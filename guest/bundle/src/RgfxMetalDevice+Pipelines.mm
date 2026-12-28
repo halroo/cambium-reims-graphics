@@ -21,7 +21,6 @@
 #include "RgfxAirArguments.hpp"
 #include "RgfxLibraryKey.hpp"
 #include "RgfxMetallibWriter.hpp"
-#include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
 
@@ -30,23 +29,12 @@
 #include <utility>
 
 #include <sys/stat.h>
-#include <unistd.h>
 
 @implementation RgfxMetalDevice (Pipelines)
 
 // --- libraries ---------------------------------------------------------------
 
 namespace {
-
-// How long a library create waits for the kext to post it on the control ring before it
-// reports the ring full: the host drains the ring as it runs, so a full ring is transient.
-constexpr useconds_t kLibraryRetrySleepUs = 1000;
-constexpr int kLibraryRetries = 2000; // about two seconds
-
-// The largest library create sent inline in the control ring (header and bytes): a
-// quarter of the ring's data, so one create never holds most of it. Larger libraries go
-// in a region block (LIBRARY_FROM_REGION).
-constexpr uint64_t kLibraryInlineMax = RGFX_CONTROL_RING_DATA_SIZE / 4;
 
 // Narrows a universal .metallib to its generic AIR slice, the only one the host compiles: for
 // QuartzCore's library that is 1.6 MB of 160 MB. Other bytes are left as they are.
@@ -156,49 +144,18 @@ std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
 				return found;
 		}
 	}
-	// A small library travels inline in its create; a larger one streams through region
-	// blocks that its chunks name, so no library is bounded by the ring's or region's size.
-	const bool inlineCreate =
-	    RGFX_LIBRARY_BYTES_OFFSET + static_cast<uint64_t>(length) + 8 <= kLibraryInlineMax;
-	RgfxRegion *region = [self region];
-	if (!inlineCreate && region == nullptr) {
-		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorNoRoute,
-			                       @"library: no device region for a large library");
-		return nil;
-	}
-	id<MTLLibrary> lib = nil;
 	uint32_t status = kRgfxNoAnswer;
-	if (inlineCreate) {
-		// Retried only while the create did not post; an answered refusal is final.
-		for (int i = 0; i < kLibraryRetries && lib == nil && status == kRgfxNoAnswer; i++) {
-			lib = [RgfxLibrary libraryWithData:bytes
-			                            length:length
-			                               key:keyed ? key : nullptr
-			                            device:self
-			                        serializer:ser
-			                            status:&status];
-			if (lib == nil && status == kRgfxNoAnswer)
-				usleep(kLibraryRetrySleepUs);
-		}
-	} else {
-		// Streamed through the process's double-buffered staging window.
-		lib = [RgfxLibrary libraryStreamingBytes:bytes
-		                                  length:length
-		                                     key:keyed ? key : nullptr
-		                                  region:region
-		                                  device:self
-		                              serializer:ser
-		                                  status:&status];
-	}
+	id<MTLLibrary> lib = [RgfxLibrary libraryWithData:bytes
+	                                           length:length
+	                                              key:keyed ? key : nullptr
+	                                           device:self
+	                                       serializer:ser
+	                                           status:&status];
 	if (lib == nil && error) {
-		if (status == kRgfxNoAnswer)
-			*error = RgfxMakeError(RgfxMetalErrorRingFull, @"library: the device ring stayed full");
-		else
-			*error = RgfxMakeError(RgfxMetalErrorRefused,
-			                       [NSString stringWithFormat:@"library: the device refused the "
-			                                                  @"library (status %u)",
-			                                                  status]);
+		*error = RgfxMakeError(RgfxMetalErrorRefused,
+		                       [NSString stringWithFormat:@"library: the device refused the "
+		                                                  @"library (status %u)",
+		                                                  status]);
 	}
 	return lib;
 }
@@ -776,25 +733,6 @@ static NSError *rgfxNotDynamicError()
 
 // --- render pipelines --------------------------------------------------------
 
-// `state`, or nil and an NSError where the host refused its create: the kext hands the create's
-// reply back before the create returns, so a refusal is known here, as Metal's creators know
-// theirs. A create whose descriptor equals one the device accepted for this process is posted
-// without waiting (RgfxKnownPipelines.hpp): the device refuses it only where the platform cannot
-// make the new state's own pipeline, which shows at its gpuResourceID and in the command buffers
-// that name it (docs/graphics-kext/design.md, "Known pipeline creates").
-template <typename State>
-static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
-{
-	if (state == nil || ![state rgfxRefused])
-		return state;
-	if (error)
-		*error = RgfxMakeError(RgfxMetalErrorRefused, @"pipeline: the device refused the pipeline");
-	return nil;
-}
-
-// Creates a render pipeline state and registers it with the device's reply reader, so
-// its reflection fills when the host answers this create's seqno. Every render-pipeline
-// entry point funnels through here.
 - (nullable id<MTLRenderPipelineState>)
     rgfxRenderPipelineForDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                             options:(MTLPipelineOption)options
@@ -810,14 +748,10 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 			return nil;
 		}
 	}
-	RgfxRenderPipelineState *state =
-	    [RgfxRenderPipelineState renderPipelineStateWithDescriptor:descriptor
-	                                                        device:self
-	                                                    serializer:[self serializer]
-	                                                         known:[self knownPipelines]
-	                                                         error:error];
-	[state rgfxRegisterWithReplyReader:[self replyReader]];
-	return rgfxUnlessRefused(state, error);
+	return [RgfxRenderPipelineState renderPipelineStateWithDescriptor:descriptor
+	                                                           device:self
+	                                                       serializer:[self serializer]
+	                                                            error:error];
 }
 
 - (id<MTLRenderPipelineState>)
@@ -903,14 +837,12 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 			return nil;
 		}
 	}
-	RgfxRenderPipelineState *state = [RgfxRenderPipelineState
+	return [RgfxRenderPipelineState
 	    meshRenderPipelineStateWithDescriptor:descriptor
 	                                   device:self
 	                               serializer:[self serializer]
 	                          maxTotalThreads:[self maxThreadsPerThreadgroup].width
 	                                    error:error];
-	[state rgfxRegisterWithReplyReader:[self replyReader]];
-	return rgfxUnlessRefused(state, error);
 }
 
 - (id<MTLRenderPipelineState>)
@@ -986,14 +918,10 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 - (nullable id<MTLComputePipelineState>)rgfxComputePipelineForFunction:(id<MTLFunction>)function
                                                                error:(__autoreleasing NSError **)error
 {
-	RgfxComputePipelineState *state =
-	    [RgfxComputePipelineState computePipelineStateWithFunction:function
-	                                                        device:self
-	                                                    serializer:[self serializer]
-	                                                         known:[self knownPipelines]
-	                                                         error:error];
-	[state rgfxRegisterWithReplyReader:[self replyReader]];
-	return rgfxUnlessRefused(state, error);
+	return [RgfxComputePipelineState computePipelineStateWithFunction:function
+	                                                           device:self
+	                                                       serializer:[self serializer]
+	                                                            error:error];
 }
 
 - (nullable id<MTLComputePipelineState>)
@@ -1001,8 +929,6 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
                              options:(MTLPipelineOption)options
                                error:(__autoreleasing NSError **)error
 {
-	// As a render pipeline's (above). A pipeline of a function alone names no archive, so it
-	// compiles whatever its options, as Metal's does.
 	if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0) {
 		NSError *miss = [RgfxBinaryArchive rgfxMissOfComputePipeline:descriptor];
 		if (miss != nil) {
@@ -1011,14 +937,10 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 			return nil;
 		}
 	}
-	RgfxComputePipelineState *state =
-	    [RgfxComputePipelineState computePipelineStateWithDescriptor:descriptor
-	                                                          device:self
-	                                                      serializer:[self serializer]
-	                                                           known:[self knownPipelines]
-	                                                           error:error];
-	[state rgfxRegisterWithReplyReader:[self replyReader]];
-	return rgfxUnlessRefused(state, error);
+	return [RgfxComputePipelineState computePipelineStateWithDescriptor:descriptor
+	                                                             device:self
+	                                                         serializer:[self serializer]
+	                                                              error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -1237,19 +1159,13 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
     newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
 {
 	return [RgfxArgumentEncoder encoderOfArguments:arguments
-	                                        region:[self region]
 	                                        device:self
 	                                    serializer:[self serializer]];
 }
 
-// The encoder of the argument buffer a buffer binding describes, as both x86 Macs make one (the
-// AMD 5300M and the Intel 630 under macOS 26.7.1: oracle_bundle argbuf.binding.lib, the same
-// encoder as the function's own of that buffer); nil for a binding of no argument buffer, as the
-// AMD answers (argbuf.binding.plain). RgfxArgumentEncoder.h says how it is laid out.
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding
 {
 	return [RgfxArgumentEncoder encoderOfBinding:bufferBinding
-	                                      region:[self region]
 	                                      device:self
 	                                  serializer:[self serializer]];
 }

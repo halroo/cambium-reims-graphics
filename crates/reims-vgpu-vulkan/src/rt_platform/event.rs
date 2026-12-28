@@ -20,63 +20,37 @@ use super::unbuilt::rt_refused;
 use super::{RtObj, RtPlatform};
 
 impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
-    /// rt's: raises the host's value; a value not above it changes nothing.
-    fn set_signaled_value(&self, signaled_value: u64) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("setSignaledValue:", self, signaled_value);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            rt::SharedEvent::set_signaled_value(self, signaled_value);
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    fn has_external_timeline(&self) -> bool {
+        rt::SharedEvent::has_external_timeline(self)
     }
 
-    /// rt's value. In a process that records, it is answered once the recorder compared what the
-    /// command buffers that signal the event to that value could have written
-    /// ([`crate::recorder::event_reached`]).
+    /// rt's: raises the host's value; a value not above it changes nothing.
+    fn set_signaled_value(&self, signaled_value: u64) -> RaiseResult<()> {
+        rt::SharedEvent::set_signaled_value(self, signaled_value);
+        Ok(())
+    }
+
+    /// rt's value.
     fn signaled_value(&self) -> u64 {
-        let value = rt::SharedEvent::signaled_value(self);
-        if let Some(id) = crate::recorder::event_key(self) {
-            crate::recorder::event_reached(id, value);
-        }
-        value
+        rt::SharedEvent::signaled_value(self)
     }
 
     /// rt's wait. False, counted, where rt refuses it: in a scheduled handler, or on rt's
     /// completion thread (a completed handler or a notification) for a value that thread has not
-    /// yet seen, which a wait there would never see. In a process that records, a wait that saw
-    /// the value reached returns once the recorder compared what the command buffers that signal
-    /// the event could have written ([`crate::recorder::event_reached`]).
+    /// yet seen, which a wait there would never see.
     fn wait_until_signaled_value(&self, value: u64, milliseconds: u64) -> bool {
-        let recorded_call = crate::recorder::rec_call!(
-            "waitUntilSignaledValue:timeoutMS:",
-            self,
-            value,
-            milliseconds
-        );
-        let recorded_answer = crate::recorder::run(|| -> bool {
-            let timeout = Duration::from_millis(milliseconds);
-            match rt::SharedEvent::wait_until_signaled_value(self, value, timeout) {
-                Ok(reached) => {
-                    if reached && let Some(id) = crate::recorder::event_key(self) {
-                        crate::recorder::event_reached(id, value);
-                    }
-                    reached
-                }
-                Err(error) => {
-                    rt_refused("waitUntilSignaledValue:timeoutMS:", &error);
-                    false
-                }
+        let timeout = Duration::from_millis(milliseconds);
+        match rt::SharedEvent::wait_until_signaled_value(self, value, timeout) {
+            Ok(reached) => reached,
+            Err(error) => {
+                rt_refused("waitUntilSignaledValue:timeoutMS:", &error);
+                false
             }
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        }
     }
 
     /// `block` runs once on rt's completion thread (the module's docs), once the value reaches
-    /// `value`. Refused, counted, after the device was quiesced, when `block` never runs. In a
-    /// process that records, `block` runs once the recorder compared what the command buffers
-    /// that signal the event to `value` could have written ([`crate::recorder::event_reached`]).
+    /// `value`. Refused, counted, after the device was quiesced, when `block` never runs.
     fn notify_listener(
         &self,
         listener: &<RtPlatform as Platform>::SharedEventListener,
@@ -84,24 +58,23 @@ impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
         block: Notification,
     ) -> RaiseResult<()> {
         let _ = listener;
-        #[cfg(test)]
-        let slot = crate::core::testkit::capture::current_slot();
-        let recorded = crate::recorder::event_key(self);
-        let notification = move |_value: u64| {
+        self.notify_reached(value, move |_| block());
+        Ok(())
+    }
+}
+
+impl RtObj<rt::SharedEvent> {
+    /// Deliver the value observed by the completion thread. A block stored on
+    /// the event must not need to retain that event just to read its value.
+    pub fn notify_reached(&self, value: u64, block: impl FnOnce(u64) + Send + 'static) {
+        let notification = move |reached: u64| {
             // A callout on rt's thread: marked ours, so a panic here aborts.
             let _env = BlockEnv::foreign();
-            if let Some(id) = recorded {
-                crate::recorder::event_reached(id, value);
-            }
-            #[cfg(test)]
-            crate::core::testkit::capture::with_slot(slot, block);
-            #[cfg(not(test))]
-            block();
+            block(reached);
         };
         if let Err(error) = rt::SharedEvent::notify_listener(self, value, notification) {
             rt_refused("notifyListener:atValue:block:", &error);
         }
-        Ok(())
     }
 }
 

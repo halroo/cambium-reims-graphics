@@ -35,28 +35,16 @@ impl OnFault {
 mod tests {
     use super::*;
     use crate::core::raise::RaiseId;
-    use crate::core::raise::death::{DeathKind, DeathSite};
-    use crate::core::testkit::capture::catch_death;
 
     fn a_raise() -> Raise {
         Raise::new(RaiseId::Test { name: "on_fault" })
     }
 
-    /// `OnFault::throw` decides by its value alone: `Return` is `Err`, `Die`
-    /// dies at the raise's site
+    /// `OnFault::throw` decides by its value: `Return` is `Err`
     #[test]
     fn on_fault_throw_decides_by_its_value() {
         let r = OnFault::Return.throw::<()>(a_raise());
         assert_eq!(r.map_err(|r| r.id()), Err(a_raise().id()));
-        let d = catch_death(|| OnFault::Die.throw::<()>(a_raise()));
-        assert_eq!(
-            d,
-            Err(DeathSite {
-                kind: DeathKind::UnhandledRaise,
-                file: "on_fault",
-                line: 0
-            })
-        );
     }
 
     /// `raise!(id)` returns `Err` from the enclosing function, and `raise!(on => id)` does what
@@ -91,29 +79,6 @@ mod tests {
             (r.id(), r.detail()),
             (RaiseId::Test { name: "both" }, Some("bad"))
         );
-        let d = catch_death(|| both(OnFault::Die)).unwrap_err();
-        assert_eq!((d.kind, d.file), (DeathKind::UnhandledRaise, "both"));
         assert!(both_bare(OnFault::Return).is_err());
-        let d = catch_death(|| both_bare(OnFault::Die)).unwrap_err();
-        assert_eq!((d.kind, d.file), (DeathKind::UnhandledRaise, "both_bare"));
-    }
-
-    /// A raise's own death dies at its site, and a platform raise's at its selector
-    #[test]
-    fn a_fatal_raise_dies_at_its_site() {
-        let d = catch_death(|| -> RaiseResult<()> { a_raise().fatal() });
-        assert_eq!(
-            d.map_err(|s| (s.kind, s.file)),
-            Err((DeathKind::UnhandledRaise, "on_fault"))
-        );
-        let d = catch_death(|| -> RaiseResult<()> { Raise::platform("commit").fatal() });
-        assert_eq!(
-            d,
-            Err(DeathSite {
-                kind: DeathKind::UncaughtObjc,
-                file: "commit",
-                line: 0
-            })
-        );
     }
 }

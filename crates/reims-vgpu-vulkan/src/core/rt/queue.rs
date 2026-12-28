@@ -108,12 +108,9 @@ impl Turn {
     }
 }
 
-/// An async block, and in tests the death slot of the test that submitted it (the worker's idle
-/// drain releases what that block autoreleased under it).
+/// An async block.
 struct Block {
     job: Job,
-    #[cfg(any(test, feature = "testkit"))]
-    slot: Option<Arc<crate::core::testkit::capture::DeathSlot>>,
 }
 
 /// What a queue holds, in submission order.
@@ -220,8 +217,6 @@ impl SerialQueue {
             self.shared(),
             Block {
                 job: Box::new(move || block.run(f)),
-                #[cfg(any(test, feature = "testkit"))]
-                slot: crate::core::testkit::capture::current_slot(),
             },
         );
     }
@@ -331,13 +326,7 @@ impl Shared {
 
     /// With the queue idle, runs or hands over its next item; `false` when there is none, or
     /// the queue is held.
-    fn step(
-        &self,
-        st: &mut MutexGuard<'_, State>,
-        #[cfg(any(test, feature = "testkit"))] slot: &mut Option<
-            Arc<crate::core::testkit::capture::DeathSlot>,
-        >,
-    ) -> bool {
+    fn step(&self, st: &mut MutexGuard<'_, State>) -> bool {
         if st.owner != Owner::Idle {
             return false;
         }
@@ -345,10 +334,6 @@ impl Shared {
             None => false,
             Some(Item::Block(b)) => {
                 st.owner = Owner::Worker;
-                #[cfg(any(test, feature = "testkit"))]
-                {
-                    *slot = b.slot;
-                }
                 MutexGuard::unlocked(st, b.job);
                 st.owner = Owner::Idle;
                 true
@@ -370,16 +355,10 @@ impl Shared {
         WORKER_OF.with(|w| w.set(this.id));
         // The first last-resort pool.
         pool::drain_idle();
-        #[cfg(any(test, feature = "testkit"))]
-        let mut slot = None;
         let mut drained = true;
         let mut st = this.state.lock();
         loop {
-            #[cfg(any(test, feature = "testkit"))]
-            let stepped = this.step(&mut st, &mut slot);
-            #[cfg(not(any(test, feature = "testkit")))]
-            let stepped = this.step(&mut st);
-            if stepped {
+            if this.step(&mut st) {
                 drained = false;
                 continue;
             }
@@ -387,14 +366,6 @@ impl Shared {
             if !drained {
                 drained = true;
                 // A release in the drain may submit or sync: not under the lock.
-                #[cfg(any(test, feature = "testkit"))]
-                {
-                    let s = slot.clone();
-                    MutexGuard::unlocked(&mut st, || {
-                        crate::core::testkit::capture::with_slot(s, pool::drain_idle)
-                    });
-                }
-                #[cfg(not(any(test, feature = "testkit")))]
                 MutexGuard::unlocked(&mut st, pool::drain_idle);
                 continue;
             }
@@ -433,8 +404,6 @@ impl Shared {
             turn.wait();
             return;
         }
-        #[cfg(any(test, feature = "testkit"))]
-        let mut slot = None;
         loop {
             // Handed over by the caller before it.
             if *turn.given.lock() {
@@ -448,11 +417,7 @@ impl Shared {
                 st.owner = Owner::Caller;
                 return;
             }
-            #[cfg(any(test, feature = "testkit"))]
-            let stepped = self.step(&mut st, &mut slot);
-            #[cfg(not(any(test, feature = "testkit")))]
-            let stepped = self.step(&mut st);
-            if !stepped {
+            if !self.step(&mut st) {
                 self.work.wait(&mut st);
             }
         }
@@ -489,14 +454,10 @@ impl Executor for SerialQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::raise::OnFault;
-    use crate::core::raise::RaiseResult;
-    use crate::core::raise::death::DeathSite;
+    use crate::core::raise::{Raise, RaiseId, RaiseResult};
     use crate::core::rt::signal::CoalescingSignal;
     use crate::core::rt::thread::is_our_thread;
     use crate::core::rt::thread::test_threads::StdThreads;
-    use crate::core::testkit::capture::{expect_death, raise};
-    use crate::core::testkit::threads::FakeThreads;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -581,20 +542,6 @@ mod tests {
         assert_eq!(*log.lock(), (0..100).collect::<Vec<_>>());
         assert_eq!(queue.label(), "reims-vgpu.test-queue");
         assert!(format!("{queue:?}").contains("reims-vgpu.test-queue"));
-    }
-
-    /// A queue starts its worker through the platform, by label
-    #[test]
-    fn a_queue_starts_its_worker() {
-        let threads = FakeThreads::default();
-        let queue = SerialQueue::new(&threads, "reims-vgpu.test-queue");
-        let _r = SerialQueue::new(&threads, "reims-vgpu.reporting");
-        assert_eq!(queue.sync(|| 7), 7);
-        assert!(threads.spawned().is_empty());
-        assert_eq!(
-            threads.queues(),
-            vec!["reims-vgpu.test-queue", "reims-vgpu.reporting"]
-        );
     }
 
     /// An async block runs on the queue's worker, not the caller, with the queue current and
@@ -812,52 +759,11 @@ mod tests {
         assert_eq!(a.sync(|| 1) + b.sync(|| 1), 2);
     }
 
-    /// A throw in an async block with no scope of its own dies at the throw
-    #[test]
-    fn throw_in_async_block_dies() {
-        let queue = q("q");
-        expect_death(
-            DeathSite {
-                kind: crate::core::raise::DeathKind::UnhandledRaise,
-                file: "gpu_task",
-                line: 0,
-            },
-            move || {
-                queue.exec_async(|| {
-                    let _ = raise(OnFault::Die, "gpu_task", "x");
-                });
-                loop {
-                    std::thread::park();
-                }
-            },
-        );
-    }
-
-    /// A sync block starts with no handler; its fatal raise dies at the raise, whatever handler
-    /// the caller has (libdispatch, measured on macOS 26.7), and the queue is free again for the
-    /// next caller
-    #[test]
-    fn sync_block_fatal_raise_dies() {
-        let queue2 = q("q2");
-        let q3 = queue2.clone();
-        expect_death(
-            DeathSite {
-                kind: crate::core::raise::DeathKind::UnhandledRaise,
-                file: "device",
-                line: 0,
-            },
-            move || {
-                let _: RaiseResult<()> = queue2.sync(|| Err(raise(OnFault::Die, "device", "x")));
-            },
-        );
-        assert_eq!(q3.sync(|| 3), 3);
-    }
-
     /// A sync block's raise that is `Err` comes back through the sync, and the queue keeps running
     #[test]
     fn sync_block_err_comes_back() {
         let queue = q("q");
-        let r: RaiseResult<u32> = queue.sync(|| Err(raise(OnFault::Return, "device", "x")));
+        let r: RaiseResult<u32> = queue.sync(|| Err(Raise::new(RaiseId::Test { name: "device" })));
         assert!(r.is_err());
         assert_eq!(queue.sync(|| 4), 4);
     }

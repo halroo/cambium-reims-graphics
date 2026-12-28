@@ -105,6 +105,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)maximize;
 @end
 
+// measured: macOS 26.5 (25F71 x86-64 Metal.framework, -[_MTLDevice getCompilerConnectionManager:]
+// and exported _MTLCreateCompilerConnectionManager): _MTLDevice's frontend compiler connection
+// manager selector (`^v20@0:8i16`), called on `self` by MTLLibraryBuilder for AIR frontend
+// compilation (LLVM versions 32023 and 32024).
+@interface IOGPUMetalDevice (RgfxCompilerConnection)
+- (nullable void *)getCompilerConnectionManager:(int)llvmVersion;
+@end
+
 // measured: macOS 27 and 26.6.1 Metal.framework — the private selectors of Metal's own library
 // (_MTLLibrary) the link route reads: its extern functions' names (`@16@0:8`), one of them by
 // name (`@24@0:8@16`, nil for a name it does not hold), and the bytes it was made from or linked

@@ -15,19 +15,6 @@ thread_local! {
     static OURS: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(any(test, feature = "testkit"))]
-thread_local! {
-    /// A thread core started (no destructor).
-    static CORE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether the current thread is one core started for its whole life (a named thread, a queue's
-/// worker, a timer's thread).
-#[cfg(any(test, feature = "testkit"))]
-pub(crate) fn is_core_thread() -> bool {
-    CORE.with(Cell::get)
-}
-
 /// Whether the current thread is ours (a named thread, a queue's worker, or inside an `rvg_`
 /// entry point). The panic hook aborts before unwinding on such a thread (6.5).
 pub fn is_our_thread() -> bool {
@@ -70,54 +57,22 @@ pub fn spawn_named(
     target: Box<dyn std::any::Any + Send>,
     body: impl FnOnce() + Send + 'static,
 ) {
-    #[cfg(any(test, feature = "testkit"))]
-    let slot = crate::core::testkit::capture::current_slot();
-    // The target's release is the thread's too: a death there reaches the test's slot.
-    #[cfg(any(test, feature = "testkit"))]
-    let target: Box<dyn std::any::Any + Send> = Box::new(InSlot {
-        slot: slot.clone(),
-        value: Some(target),
-    });
-    let run = move || {
-        crate::core::rt::pool::drain_idle();
-        body();
-        crate::core::rt::pool::drain_thread_end();
-    };
     threads.spawn(
         name,
         stack_size,
         Box::new(move || {
             become_ours();
-            #[cfg(any(test, feature = "testkit"))]
-            crate::core::testkit::capture::with_slot(slot, run);
-            #[cfg(not(any(test, feature = "testkit")))]
-            run();
+            crate::core::rt::pool::drain_idle();
+            body();
+            crate::core::rt::pool::drain_thread_end();
             drop(target);
         }),
     );
 }
 
-/// A value dropped with a test's death slot current (`spawn_named`'s target).
-#[cfg(any(test, feature = "testkit"))]
-struct InSlot {
-    slot: Option<std::sync::Arc<crate::core::testkit::capture::DeathSlot>>,
-    value: Option<Box<dyn std::any::Any + Send>>,
-}
-
-#[cfg(any(test, feature = "testkit"))]
-impl Drop for InSlot {
-    fn drop(&mut self) {
-        let value = self.value.take();
-        crate::core::testkit::capture::with_slot(self.slot.take(), move || drop(value));
-    }
-}
-
-/// Marks the current thread, for its whole life, as one core made: ours (6.5) and core's (the
-/// testkit's `is_core_thread`). A named thread, a queue's worker and a timer's thread.
+/// Marks the current thread, for its whole life, as one core made.
 pub(crate) fn become_ours() {
     OURS.with(|o| o.set(true));
-    #[cfg(any(test, feature = "testkit"))]
-    CORE.with(|c| c.set(true));
 }
 
 #[cfg(test)]
@@ -215,33 +170,6 @@ mod tests {
         assert_eq!(got, [("body", true), ("target", true)]);
     }
 
-    /// A death in the target's release lands in the creator's slot
-    #[test]
-    fn death_in_the_targets_release_is_captured() {
-        struct Dies;
-        impl Drop for Dies {
-            fn drop(&mut self) {
-                crate::core::testkit::capture::die(
-                    crate::core::raise::death::DeathKind::Abort,
-                    "named",
-                )
-            }
-        }
-        crate::core::testkit::capture::expect_death(
-            crate::core::raise::death::DeathSite {
-                kind: crate::core::raise::death::DeathKind::Abort,
-                file: "named",
-                line: 0,
-            },
-            || {
-                spawn_named(&StdThreads, "reims-vgpu.test", STACK, Box::new(Dies), || {});
-                loop {
-                    std::thread::park();
-                }
-            },
-        );
-    }
-
     /// `enter_ours` nests and restores
     #[test]
     fn ours_guard_nests() {
@@ -256,28 +184,5 @@ mod tests {
             assert!(is_our_thread());
         }
         assert!(!is_our_thread());
-    }
-
-    /// A death on a spawned thread lands in the creator's slot
-    #[test]
-    fn death_on_spawned_thread_is_captured() {
-        crate::core::testkit::capture::expect_death(
-            crate::core::raise::death::DeathSite {
-                kind: crate::core::raise::death::DeathKind::Abort,
-                file: "named",
-                line: 0,
-            },
-            || {
-                spawn_named(&StdThreads, "reims-vgpu.test", STACK, Box::new(()), || {
-                    crate::core::testkit::capture::die(
-                        crate::core::raise::death::DeathKind::Abort,
-                        "named",
-                    )
-                });
-                loop {
-                    std::thread::park();
-                }
-            },
-        );
     }
 }

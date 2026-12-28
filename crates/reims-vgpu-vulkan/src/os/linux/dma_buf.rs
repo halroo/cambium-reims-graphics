@@ -2,9 +2,9 @@
 //! device that imports no shared memory as host memory.
 //!
 //! RADV imports host memory as an amdgpu userptr, which Mesa asks for with
-//! `AMDGPU_GEM_USERPTR_ANONONLY`, so the kernel refuses every page with a file behind it: the
-//! guest's RAM (QEMU's `memory-backend-memfd`) and every range the library makes a view of are
-//! shared mappings of memfds, and none of them imports. `/dev/udmabuf` makes a dma-buf of those
+//! `AMDGPU_GEM_USERPTR_ANONONLY`, so the kernel refuses every page with a file behind it:
+//! every range the library makes a view of is a shared mapping of a memfd, and none of them
+//! imports as userptr. `/dev/udmabuf` makes a dma-buf of those
 //! same memfd pages (`UDMABUF_CREATE_LIST`), and RADV imports that
 //! (`VK_EXT_external_memory_dma_buf`). Measured on a Radeon 780M (RADV of Mesa 26.0.8, Linux 7.0,
 //! 2026-10-11), with no runtime between:
@@ -53,21 +53,18 @@
 //!   pages by pointer did (3.1), against 5.3 over 4 KiB pages.
 //!
 //! So a dma-buf of huge pages helps the RX 7900 XTX as the pages themselves would, and the Radeon
-//! 780M only within a window of a few MiB. QEMU puts guest RAM's memfd on huge pages (its advice
-//! and a collapse after the prealloc, `vendor/qemu/backends/hostmem.c`), and a udmabuf of them
-//! binds right on the Linux a VM on the device needs, 7.2 or later (reims-ctl's start check and
-//! the device's realize refuse an older one): 7.2 builds a udmabuf's table from its pages
+//! 780M only within a window of a few MiB. A udmabuf of huge pages
+//! binds right on Linux 7.2 or later: 7.2 builds a udmabuf's table from its pages
 //! themselves (`sg_alloc_table_from_pages` in `get_sg_table`, upstream 5bf888673e0d, read from
 //! code). Linux 6.11 to 7.1 built it with an entry a base page that names a large folio's head
 //! page and the page's offset in it, past `PAGE_SIZE` (`sg_set_folio`), and amdgpu's import
 //! (`drm_prime_sg_to_dma_addr_array`, under dma-direct, as an AMD integrated GPU runs by default)
 //! binds an entry at a folio's page k to k + 1 pages, so the buffer's pages after the first lie
-//! on other pages: a macOS guest's kernel memory was overwritten so on a Radeon 890M with Linux
-//! 6.18.59 (issue 185).
+//! on other pages.
 //!
 //! What udmabuf takes besides ([`Refusal`]): memfds sealed against shrinking (`F_SEAL_SHRINK`,
-//! which QEMU's `seal=on`, its default, sets, and [`super::vm::memfd`] sets on the library's own),
-//! at page offsets. The device node is the `kvm` group's on Ubuntu.
+//! which [`super::vm::memfd`] sets on the library's own),
+//! at page offsets.
 
 use std::fmt;
 use std::io;

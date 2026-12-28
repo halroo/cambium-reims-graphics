@@ -285,22 +285,6 @@ pub trait GpuDevice<P: Platform>: Handle {
         let _ = (on, desc);
         Ok(None)
     }
-    /// No Metal counterpart: a surface of `planes`, each plane a texture of the platform's over
-    /// the shared Direct3D 11 texture its handle names, which another API writes
-    /// ([`ImportedSurface`](super::resource::ImportedSurface)). The host's video on Windows
-    /// draws its pictures into the IOSurface device caches' plane images this way. The answer is
-    /// `Ok(None)` where the platform makes none: the default, and a device that imports no such
-    /// texture. The caller then keeps the planes in images of its own. Reached both under a
-    /// handler and with none: `on` says which this call is.
-    #[cfg(windows)]
-    fn import_d3d11_surface(
-        &self,
-        on: OnFault,
-        planes: &[super::resource::D3d11PlaneDesc<'_>],
-    ) -> RaiseResult<Option<super::resource::ImportedSurface<P>>> {
-        let _ = (on, planes);
-        Ok(None)
-    }
     /// sel: newCommandQueue
     /// Never nil-checked. No path reaches it under a handler: a raise inside it dies at the send.
     fn new_command_queue(&self) -> Option<P::CommandQueue>;
@@ -385,13 +369,9 @@ pub trait GpuDevice<P: Platform>: Handle {
         waiting: &mut dyn FnMut(usize),
     ) -> Result<Settled, String>;
     /// No Metal counterpart: whether the device copies between its buffers and the guest's RAM
-    /// by the RAM's host addresses ([`BlitEncoder::copy_from_guest_ram`],
-    /// [`BlitEncoder::copy_to_guest_ram`]), so a copy of guest pages needs no view of them.
+    /// by the RAM's host addresses, so a copy of guest pages needs no view of them.
     /// False where the platform has no such copy; where true, a copy may still be refused, and
     /// the caller copies another way.
-    ///
-    /// [`BlitEncoder::copy_from_guest_ram`]: super::blit::BlitEncoder::copy_from_guest_ram
-    /// [`BlitEncoder::copy_to_guest_ram`]: super::blit::BlitEncoder::copy_to_guest_ram
     fn copies_guest_ram(&self) -> bool;
     /// No Metal counterpart: whether textures over an IOSurface's own pages, which `pages`, a
     /// no-copy buffer of this device over all of them from the surface's first byte, lies over,

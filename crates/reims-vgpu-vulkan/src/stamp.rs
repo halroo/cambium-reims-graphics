@@ -1,10 +1,6 @@
-//! The library's build stamp: the commit it was built from, which the C API's crate stamps at its
-//! build (`reims-vgpu-c`'s build script: `git rev-parse HEAD`, with `-dirty` where a tracked file
-//! of the tree differed from it, `unknown` for a build outside a checkout) and hands here at its
-//! first call ([`set_commit`]). The device's start line names it (`rt_platform::device`'s
-//! `BuildLine`), the recorder's stats file (`recorder_commit`), and the line a host's ask for the
-//! counts writes ([`line()`]), so a report of a running VM says which build its QEMU runs. A
-//! diagnostic: nothing decides on it, and the guest sees nothing of it.
+//! The library's build stamp: the commit it was built from ([`set_commit`]). The device's start
+//! line names it (`rt_platform::device`'s `BuildLine`), along with the diagnostic counts header
+//! ([`line()`]). A diagnostic: nothing decides on it.
 
 use std::sync::OnceLock;
 

@@ -28,7 +28,7 @@ pub enum RaiseId {
     /// origin names the selector.
     Platform,
     /// A test's own raise, which dies uncaught at the site it names.
-    #[cfg(any(test, feature = "testkit"))]
+    #[cfg(test)]
     Test {
         /// The site's name.
         name: &'static str,
@@ -38,7 +38,7 @@ pub enum RaiseId {
 impl fmt::Display for RaiseId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(any(test, feature = "testkit"))]
+            #[cfg(test)]
             RaiseId::Test { name } => write!(f, "test.{name}"),
             RaiseId::Platform => f.write_str("platform.raised"),
         }
@@ -209,7 +209,7 @@ pub(crate) fn death_site(id: RaiseId, origin: Origin) -> DeathSite {
             file: sel,
             line: 0,
         },
-        #[cfg(any(test, feature = "testkit"))]
+        #[cfg(test)]
         (RaiseId::Test { name }, _) => DeathSite {
             kind: DeathKind::UnhandledRaise,
             file: name,

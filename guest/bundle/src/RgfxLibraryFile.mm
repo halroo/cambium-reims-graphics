@@ -7,8 +7,12 @@
 #import <Metal/Metal.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -40,6 +44,34 @@ NSError *notOpened(NSString *path, NSString *reason)
 NSString *reasonOf(int code)
 {
 	return @(strerror(code));
+}
+
+// Foundation may copy the entire library even with NSDataReadingMappedIfSafe.
+// A local read-only volume lets the library keep the file's pages instead. Check
+// the opened file and its mount together so a path change cannot substitute a
+// writable file between the check and mmap. The NSData can outlive this call.
+NSData *mapReadOnlyLibrary(const char *path)
+{
+	const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return nil;
+
+	struct stat st = {};
+	struct statfs fs = {};
+	void *bytes = MAP_FAILED;
+	constexpr auto required = MNT_LOCAL | MNT_RDONLY;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && fstatfs(fd, &fs) == 0 &&
+	    (fs.f_flags & (required | MNT_REMOVABLE)) == required)
+		bytes = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (bytes == MAP_FAILED)
+		return nil;
+
+	return [[NSData alloc] initWithBytesNoCopy:bytes
+	                                    length:static_cast<NSUInteger>(st.st_size)
+	                               deallocator:^(void *base, NSUInteger size) {
+		                               munmap(base, size);
+	                               }];
 }
 
 // The POSIX error under Foundation's error of a read, 0 where it names none.
@@ -74,7 +106,10 @@ NSData *RgfxLibraryFileData(NSString *path, NSError *__autoreleasing *error)
 		answer = endOfFile();
 	} else {
 		NSError *readError = nil;
-		data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readError];
+		if (S_ISREG(st.st_mode) && st.st_size > 0)
+			data = mapReadOnlyLibrary(path.fileSystemRepresentation);
+		if (data == nil)
+			data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readError];
 		if (data == nil) {
 			// Foundation's error names the read's POSIX error; where it names none, its own words
 			// stand for strerror's.

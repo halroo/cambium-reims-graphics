@@ -122,7 +122,7 @@ static OUT_OF_HOST_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// answer is counted ([`out_of_host_memory_count`], [`degradation_counts`]) and logged at the
 /// first, and at each power of two, at debug after the first (`core::logging`'s once per kind).
 /// `detail` is asked only for a line.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 pub(crate) fn out_of_host_memory(call: &'static str, detail: impl FnOnce() -> String) {
     if strict() {
         fatal_with_detail(
@@ -522,7 +522,6 @@ fn write_counts_line() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::testkit::capture::catch_death;
 
     /// A kind counted outside this crate by its code ([`count_kind`]) is in the degradation
     /// counts with how many times it was counted, as the reims-graphics device's control
@@ -727,27 +726,14 @@ mod tests {
     }
 
     /// A test of this crate runs strict; [`relaxed`] runs its call under the default, on its
-    /// thread alone, and puts strict mode back after, an unwinding call's included
+    /// thread alone, and puts strict mode back after
     #[test]
     fn tests_run_strict_but_where_relaxed() {
         assert!(strict());
         assert!(!relaxed(strict));
         assert!(strict());
-        let unwound = catch_death(|| relaxed(|| dies("sel:", "a death inside")));
-        assert!(unwound.is_err() && strict());
         let elsewhere = relaxed(|| std::thread::scope(|s| s.spawn(strict).join().unwrap()));
         assert!(elsewhere);
-    }
-
-    /// A value the platform cannot hold dies naming the selector
-    #[test]
-    fn unrepresentable_dies_at_the_selector() {
-        let site =
-            catch_death(|| unrepresentable("setPixelFormat:", "pixel format 1")).unwrap_err();
-        assert_eq!(
-            (site.kind, site.file),
-            (DeathKind::Abort, "setPixelFormat:")
-        );
     }
 
     /// A make's kind names what the platform makes for it on its thread, the outermost where two

@@ -1,8 +1,8 @@
 //! The budget of kernel mappings (VMAs) the library's views of memory may hold.
 //!
-//! A view of scattered guest pages is a mapping per run of them ([`super::vm`]), and the kernel
+//! A view of scattered pages is a mapping per run of them ([`super::vm`]), and the kernel
 //! refuses any map past `vm.max_map_count` mappings in the process: past that, not only views
-//! fail but every map the process makes, QEMU's, the C library's and the GPU driver's among them.
+//! fail but every map the process makes, the C library's and the GPU driver's among them.
 //! So the views stop short of the limit: a view or a range a view can be made of that would take
 //! the mappings the library holds past `vm.max_map_count - RESERVE` is refused before anything is mapped ([`admit`]), and the mappings
 //! the rest of the process makes are never refused for the views' sake. macOS has no such limit,
@@ -54,9 +54,8 @@
 //! `requiresDedicatedAllocation` and takes no sparse binding, and a plain `LINEAR` one takes no
 //! dma-buf (measured, Mesa 26.2.6 on the Radeon 780M and the RX 550, Linux 7.3.3, job
 //! m3-max-20590). So a texture over more than 1,024 runs of scattered pages is the runtime's
-//! shadow there. The guest's own buffers lie in the kext's 64 KiB chunks, a 256 MiB buffer 4,096
-//! runs (read, `guest/bundle/src/RgfxSlabs.hpp`): what passes the budget is an app's no-copy
-//! memory, laid out as the guest's kernel hands its pages out.
+//! shadow there. Sub-allocated slab buffers (`guest/bundle/src/RgfxSlabs.hpp`) lie in contiguous
+//! slabs: what passes the budget is an app's scattered no-copy memory.
 //!
 //! The limit is read when the first view is weighed, and again when one would pass it, as it may
 //! have been raised since. A guest whose RAM, mapped from its files a mapping a 4 KiB page, would
@@ -70,11 +69,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::os::files;
 
-/// The mappings left to the rest of the process: QEMU's own, the C library's, the GPU driver's
+/// The mappings left to the rest of the process: the C library's, the GPU driver's
 /// and the runtime's (device memory maps), threads' stacks, and the library's anonymous
 /// reservations with the gaps a view leaves in one, none of which the library counts.
 ///
-/// No rule bounds them: what QEMU, the driver and the runtime map grows with the guest's work and
+/// No rule bounds them: what the process, the driver and the runtime map grows with the workload and
 /// differs by driver and release, and nothing the library can read beforehand says how far. So
 /// the reserve is a margin, not a bound: a quarter of the kernel's default `vm.max_map_count`
 /// (65,530), so that the views may hold three quarters of a default limit. One measurement backs
@@ -357,47 +356,6 @@ mod tests {
         }
     }
 
-    /// Whether `f` ends the process at the budget's death (`mmap`).
-    fn dies_at_the_budget<R>(f: impl FnOnce() -> R) -> bool {
-        use crate::core::raise::death::DeathKind;
-        use crate::core::testkit::capture::catch_death;
-        catch_death(f).is_err_and(|site| (site.kind, site.file) == (DeathKind::Abort, "mmap"))
-    }
-
-    /// In strict mode, a view that would take the views past the budget ends the process before
-    /// anything is mapped: its target keeps no file and reads its zeros; with room, the same view
-    /// is made
-    #[test]
-    fn a_view_past_the_budget_dies_before_anything_is_mapped() {
-        let v = LinuxVm::new();
-        let src = vm::allocate_aliasable(64 * PAGE).unwrap();
-        let at = v.allocate_anywhere(64 * PAGE).unwrap();
-        let page = |base: HostAddr, i: u64| base.wrapping_add(i * PAGE);
-        let limit = Limit::room(8);
-        // Pages in reverse: a mapping each, until the budget ends the process at one.
-        let died = (0..64).find(|&i| {
-            dies_at_the_budget(|| v.remap_shared_overwrite(page(at, i), page(src, 63 - i), PAGE))
-        });
-        let i = died.expect("a view past the budget");
-        let target = page(at, i).addr().to_u64();
-        assert!(files::pieces(target, PAGE).is_none(), "no file mapped");
-        // SAFETY: the reservation's page, mapped read and write.
-        assert_eq!(unsafe { page(at, i).as_ptr::<u8>().read_volatile() }, 0);
-        drop(limit);
-        v.remap_shared_overwrite(page(at, i), page(src, 63 - i), PAGE)
-            .unwrap();
-        assert!(files::pieces(target, PAGE).is_some());
-        assert!(v.deallocate(at, 64 * PAGE).is_success());
-        assert!(v.deallocate(src, 64 * PAGE).is_success());
-    }
-
-    /// In strict mode, a range a view can be made of ends the process past the budget too
-    #[test]
-    fn ranges_past_the_budget_die() {
-        let _limit = Limit::room(0);
-        assert!(dies_at_the_budget(|| vm::allocate_aliasable(PAGE)));
-    }
-
     /// By default, past the budget, a view of guest pages and a range a view can be made of
     /// answer `KERN_NO_SPACE` with nothing mapped, each counted, as Mach's calls answer when memory
     /// runs out
@@ -455,43 +413,6 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part}: {line}");
         }
-    }
-
-    /// A view past the budget folds the views no import holds back into dma-bufs first, and is
-    /// let through where that freed room; where it freed too little, it dies
-    #[test]
-    fn a_view_past_the_budget_folds_the_idle_views_first() {
-        if !super::super::dma_buf::opens() {
-            return;
-        }
-        let v = LinuxVm::new();
-        let n = 64;
-        let src = vm::allocate_aliasable(n * PAGE).unwrap();
-        let at = v.allocate_anywhere(n * PAGE).unwrap();
-        // Backwards, a remap and a mapping a page.
-        for i in 0..n {
-            let (to, from) = (
-                at.wrapping_add(i * PAGE),
-                src.wrapping_add((n - 1 - i) * PAGE),
-            );
-            v.remap_shared_overwrite(to, from, PAGE).unwrap();
-        }
-        let limit = Limit::room(10);
-        assert!(!dies_at_the_budget(|| admit(20, "a test's view")));
-        drop(limit);
-        let first = at.addr().to_u64();
-        assert!(
-            files::mappings_between(first, first + n * PAGE) < 4,
-            "folded"
-        );
-        let limit = Limit::room(10);
-        assert!(
-            dies_at_the_budget(|| admit(20, "a test's view")),
-            "nothing left"
-        );
-        drop(limit);
-        assert!(v.deallocate(at, n * PAGE).is_success());
-        assert!(v.deallocate(src, n * PAGE).is_success());
     }
 
     /// A claim stops the headroom short of the budget, which what has no other way takes

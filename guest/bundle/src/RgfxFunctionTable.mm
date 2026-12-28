@@ -120,6 +120,7 @@ void noteNoAnswer(const char *what, uint32_t status)
 	                                                                           device:device
 	                                                                       serializer:serializer];
 	if (table) {
+		table->_rgfxTracksInFlight = 1;
 		table->_count = count;
 		table->_resourceId = state.gpu_resource_id;
 		table->_allocatedSize = state.allocated_size;

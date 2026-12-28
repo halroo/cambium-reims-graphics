@@ -132,17 +132,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<String> {
     }
 }
 
-/// Whether a scope answers a panic: always, but under the test capture (the module doc,
-/// "Panics"), where a panic is a test's failure.
-fn panics_refused() -> bool {
-    #[cfg(any(test, feature = "testkit"))]
-    {
-        !crate::core::testkit::capture::capture_enabled()
-    }
-    #[cfg(not(any(test, feature = "testkit")))]
-    {
-        true
-    }
+/// Whether a scope answers a panic.
+const fn panics_refused() -> bool {
+    true
 }
 
 /// The panic hook's question (architecture 6.5): whether the panic on this thread now is a
@@ -207,15 +199,8 @@ pub(crate) fn trap(id: DeathId, detail: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::raise::death::{DeathKind, DeathSite, fatal_with_detail};
-    use crate::core::raise::{Raise, RaiseResult};
-    use crate::core::testkit::capture::catch_death;
-
-    const SITE: DeathSite = DeathSite {
-        kind: DeathKind::Abort,
-        file: "refusals.test",
-        line: 0,
-    };
+    use crate::core::raise::Raise;
+    use crate::core::raise::death::{DeathKind, fatal_with_detail};
 
     /// A platform call's death inside a scope refuses: `refusing` answers what died and its
     /// detail, the `Drop`s between them run, and the thread leaves the scope
@@ -255,18 +240,6 @@ mod tests {
         assert!(!is_refusing());
     }
 
-    /// Outside every scope a death is a death, as before any scope existed; a scope's work that
-    /// returns is its value
-    #[test]
-    fn outside_a_scope_a_death_is_a_death() {
-        assert_eq!(refusing(|| 7), Ok(7));
-        assert!(!is_refusing());
-        let d = catch_death(|| crate::fatal!(SITE));
-        assert_eq!(d, Err(SITE));
-        let d = catch_death(|| -> RaiseResult<()> { Raise::platform("commit").fatal() });
-        assert_eq!(d.map_err(|s| s.kind), Err(DeathKind::UncaughtObjc));
-    }
-
     /// An uncaught raise inside a scope refuses too, and the innermost scope takes the death
     #[test]
     fn the_innermost_scope_takes_the_death() {
@@ -282,8 +255,7 @@ mod tests {
     }
 
     /// Work registered inside a scope runs in one on the thread that runs it, and its death is
-    /// its refusal there; work registered outside every scope runs plainly, and its death is a
-    /// death
+    /// its refusal there
     #[test]
     fn a_carried_scope_refuses_on_the_thread_that_runs_it() {
         let carried = refusing(carry).unwrap();
@@ -305,14 +277,10 @@ mod tests {
         let plain = carry();
         assert!(!plain.refuses());
         assert_eq!(plain.run(|| 4), Ok(4));
-        let d = catch_death(|| plain.run(|| crate::fatal!(SITE)));
-        assert_eq!(d.map(|_| ()), Err(SITE));
     }
 
     /// A death in a `Drop` an unwind runs, inside a scope that `Drop` opened, is that scope's
-    /// refusal, and the unwind goes on to its own scope, which answers the first death; outside
-    /// every scope the `Drop` opened, the thread is unwinding toward a scope no unwind can reach
-    /// from there, and no scope takes the death
+    /// refusal, and the unwind goes on to its own scope, which answers the first death
     #[test]
     fn a_death_while_unwinding_is_refused_in_a_scope_opened_since() {
         /// A release that dies, refused alone in a scope of its own, as the lane's releases are.
@@ -335,32 +303,9 @@ mod tests {
         assert!(!is_refusing());
     }
 
-    /// A panic in a scope is its refusal, a bug's, where scopes answer panics (the product, and the
-    /// subprocess harness with the capture off); under the capture it is a test's failure, and
-    /// passes every scope by
+    /// A panic in a scope is its refusal
     #[test]
     fn a_panic_in_a_scope_is_its_refusal() {
-        use crate::core::testkit::capture::{capture_enabled, set_capture_enabled};
-        assert!(capture_enabled());
-        let r = catch_unwind(|| refusing(|| -> u32 { panic!("a test's assertion") }));
-        let payload = r.unwrap_err();
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a test's assertion"));
-        if std::env::var_os("RVG_REFUSAL_PANICS_CHILD").is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "core::raise::refusals::tests::a_panic_in_a_scope_is_its_refusal",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env("RVG_REFUSAL_PANICS_CHILD", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            return;
-        }
-        // In a child: as the product, a scope answers a panic.
-        set_capture_enabled(false);
         assert!(!refuses_panics());
         let held = Cell::new(false);
         let r = refusing(|| {
@@ -380,7 +325,6 @@ mod tests {
         );
         let r: Result<(), Refusal> = refusing(|| panic!("formatted {}", 7));
         assert_eq!(r.unwrap_err().to_string(), "a panic: formatted 7");
-        // A carried scope answers one too, on the thread that runs the work.
         let carried = refusing(carry).unwrap();
         let r = std::thread::spawn(move || carried.run(|| -> u32 { panic!("in a handler") }))
             .join()

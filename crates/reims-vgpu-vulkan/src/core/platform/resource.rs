@@ -180,22 +180,14 @@ pub enum MemoryFor {
 }
 
 /// A buffer's memory, exported for another API to import: from [`Buffer::export_memory`], an
-/// opaque file descriptor (Unix: `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`) or opaque Win32
-/// NT handle (Windows: `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT`) of its allocation,
-/// which CUDA's `cuImportExternalMemory` takes with the allocation's size and whether it is
-/// dedicated, and the buffer's place in it, which `cuExternalMemoryGetMappedBuffer` takes; from
-/// [`Buffer::export_dma_buf`], a dma-buf of the allocation, which VA-API imports with the planes'
-/// offsets in it (the buffer's own offset added). The buffer must outlive what the importer reads
-/// or writes through it.
+/// opaque file descriptor (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`) of its allocation;
+/// from [`Buffer::export_dma_buf`], a dma-buf of the allocation. The buffer must outlive what the
+/// importer reads or writes through it.
 #[derive(Debug)]
 pub struct ExportedMemory {
     /// A new file descriptor on Unix: an import that succeeds takes it, else dropping it closes it.
     #[cfg(unix)]
     pub fd: std::os::fd::OwnedFd,
-    /// A new NT handle on Windows: the importer duplicates/retains its own reference and dropping
-    /// this closes it.
-    #[cfg(windows)]
-    pub handle: std::os::windows::io::OwnedHandle,
     /// The allocation's bytes.
     pub allocation_size: u64,
     /// The buffer's first byte in the allocation.
@@ -210,10 +202,9 @@ pub struct ExportedMemory {
 /// ([`GpuDevice::new_exported_surface`](super::device::GpuDevice::new_exported_surface)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceHandle {
-    /// An opaque handle (opaque fd on Unix, opaque Win32 NT handle on Windows), which CUDA
-    /// imports (NVDEC's landing).
+    /// An opaque file descriptor (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`).
     Opaque,
-    /// A dma-buf, which VA-API imports.
+    /// A dma-buf, which VA-API or `IOSurface` imports.
     DmaBuf,
 }
 
@@ -292,57 +283,6 @@ pub struct ExportedSurface<P: Platform> {
     pub planes: Vec<P::Texture>,
     /// The memory they lie in.
     pub memory: std::sync::Arc<dyn SurfaceMemory>,
-}
-
-/// No Metal counterpart: one plane of a surface over Direct3D 11 textures that another API
-/// writes ([`GpuDevice::import_d3d11_surface`](super::device::GpuDevice::import_d3d11_surface)).
-/// The plane is the shared 2D texture `handle` names, of one level, slice and sample, and its
-/// elements are `image_format`'s, and it was made with `bind_flags`. Its texture is of
-/// `pixel_format`, `width` by `height`, with Metal's `usage`. The handle is borrowed for the
-/// call: the caller may close it afterwards.
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug)]
-pub struct D3d11PlaneDesc<'a> {
-    /// The NT handle the texture is shared through.
-    pub handle: std::os::windows::io::BorrowedHandle<'a>,
-    /// The `MTLPixelFormat` of the texture's elements: `R8Unorm` or `R16Unorm` for a luma
-    /// plane, `R16Uint` or `R32Uint` for a chroma plane whose element is one packed pair.
-    pub image_format: u64,
-    /// The `MTLPixelFormat` of the plane's texture: `R8Unorm`, `RG8Unorm`, `R16Unorm` or
-    /// `RG16Unorm`.
-    pub pixel_format: u64,
-    /// Its width in texels.
-    pub width: u64,
-    /// Its height in texels.
-    pub height: u64,
-    /// Its texture's `MTLTextureUsage`.
-    pub usage: u64,
-    /// The `BindFlags` (`D3D11_TEXTURE2D_DESC`) the Direct3D 11 texture was made with: the
-    /// plane's image takes the uses they give and no other, so a texture usage they do not give
-    /// is refused.
-    pub bind_flags: u32,
-}
-
-/// No Metal counterpart: the memory of a surface over Direct3D 11 textures ([`ImportedSurface`]),
-/// which another API writes.
-#[cfg(windows)]
-pub trait ImportedSurfaceMemory: Send + Sync {
-    /// Says that the other API wrote the planes and waited for those writes to be done, so that
-    /// the device's later reads of the planes see the writes.
-    /// `Err` says why the device will not see them.
-    fn external_writes_done(&self) -> Result<(), String>;
-}
-
-/// No Metal counterpart: a surface over Direct3D 11 textures
-/// ([`GpuDevice::import_d3d11_surface`](super::device::GpuDevice::import_d3d11_surface)). It
-/// holds each plane's texture, in the description's order, with no resource index of the guest's,
-/// and the memory they lie in. The textures and the memory go together.
-#[cfg(windows)]
-pub struct ImportedSurface<P: Platform> {
-    /// Each plane's texture, in the description's order.
-    pub planes: Vec<P::Texture>,
-    /// The memory they lie in.
-    pub memory: std::sync::Arc<dyn ImportedSurfaceMemory>,
 }
 
 /// `MTLTexture` (with `MTLTextureSPI`).
@@ -862,31 +802,6 @@ mod tests {
     /// (`super::retarget_chain`, `rt_platform::texture`'s
     /// `retargets_chain_onto_the_last_image_on_vulkan`): a view retargeted onto an image moves on
     /// with that image's own retarget, and so does a view made of the first image after its
-    /// retarget
-    #[test]
-    fn the_fake_platform_keeps_the_chain_of_retargets() {
-        use crate::core::platform::Platform as _;
-        use crate::core::platform::device::GpuDevice as _;
-        use crate::core::platform::values::TextureDesc;
-        use crate::core::raise::OnFault;
-        use crate::core::testkit::FakePlatform;
-        let p = FakePlatform::new();
-        let device = p.device();
-        let desc = TextureDesc {
-            pixel_format: 70,
-            width: 4,
-            height: 4,
-            ..TextureDesc::default()
-        };
-        let image = || {
-            let made = device.new_texture(OnFault::Die, &p.texture_descriptor(&desc));
-            made.expect("never a raise").expect("a texture")
-        };
-        let (first, second, third) = (image(), image(), image());
-        let (counts, _, _) = super::retarget_chain::<FakePlatform>(&first, &second, &third);
-        assert_eq!(counts, super::RETARGET_CHAIN);
-    }
-
     /// A function constant's packed size follows its type's lanes, a `long4` the widest, and a
     /// type no function constant takes has none (the sizes Apple's compiler gives the `CNST` table
     /// of a library of such constants)

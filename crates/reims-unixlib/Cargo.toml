@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "reims-unixlib"
+description = "In-process Linux ELF Vulkan runtime (libm2v_unix.so) and brokerless publisher (reims-publish) for dual-ABI Darwin GPUBundle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lib]
+name = "m2v_unix"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "reims-publish"
+path = "src/bin/reims-publish.rs"
+
+[features]
+# Private debugger counters for import-path measurements. No ABI changes.
+surface-stats = []
+
+[dependencies]
+reims-vgpu-vulkan.workspace = true
+reims-vgpu-graphics.workspace = true
+metal2vulkan.workspace = true
+metal2vulkan-runtime.workspace = true
+parking_lot.workspace = true
+zerocopy.workspace = true
+log.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+ash.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

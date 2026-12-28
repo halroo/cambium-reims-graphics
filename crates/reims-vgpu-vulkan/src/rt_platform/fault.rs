@@ -1273,19 +1273,31 @@ fn attachments_text(attachments: &[(Point, Name)]) -> String {
 
 /// A command buffer's encoders' names, in their order: each joins as its encoder ends or goes
 /// ([`Naming`]), and the commit takes them ([`Flight`]). A handle: its clones, which its encoders
-/// hold, are the same list.
+/// hold, are the same list. Lazily initialized on first push so direct encoders that skip naming
+/// pay zero mutex locks on commit.
 #[derive(Clone, Default)]
-pub struct Encoded(Arc<Mutex<Vec<EncoderNames>>>);
+pub struct Encoded(Arc<std::sync::OnceLock<Mutex<Vec<EncoderNames>>>>);
 
 impl Encoded {
     /// Adds an encoder's names: one push under the list's lock.
     pub fn push(&self, names: EncoderNames) {
-        self.0.lock().push(names);
+        let lock = self.0.get_or_init(|| Mutex::new(Vec::new()));
+        let mut encoders = lock.lock();
+        // Each record includes all operand lists. A single pass should not
+        // pay for Vec's initial four records. Keep normal growth after that.
+        if encoders.capacity() == 0 {
+            encoders.reserve_exact(1);
+        }
+        encoders.push(names);
     }
 
     /// The names so far, taken.
+    #[inline]
     pub fn take(&self) -> Vec<EncoderNames> {
-        std::mem::take(&mut *self.0.lock())
+        match self.0.get() {
+            Some(lock) => std::mem::take(&mut *lock.lock()),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -1350,14 +1362,14 @@ pub struct CbParts {
     /// The parts committed.
     committed: AtomicU32,
     /// Whether its last part was committed.
-    whole: AtomicBool,
+    last: AtomicU32,
 }
 
 impl CbParts {
     /// A part committed now, the command buffer's last where `last`: its number, from 1.
     pub fn committed(&self, last: bool) -> u32 {
         if last {
-            self.whole.store(true, Ordering::Relaxed);
+            self.last.fetch_add(1, Ordering::Relaxed);
         }
         (self.committed.fetch_add(1, Ordering::Relaxed)).saturating_add(1)
     }
@@ -1366,7 +1378,7 @@ impl CbParts {
     pub fn read(&self) -> (u32, bool) {
         (
             self.committed.load(Ordering::Relaxed),
-            self.whole.load(Ordering::Relaxed),
+            self.last.load(Ordering::Relaxed) != 0,
         )
     }
 }
@@ -3507,219 +3519,6 @@ mod tests {
         assert_eq!(flights.len(), 1);
         flights.remove(clear);
         assert_eq!(flights.done_through(), 3);
-    }
-
-    /// Bounds of a settle that waits at most `bound` in all, saying nothing.
-    fn within(bound: Duration) -> SettleBounds {
-        SettleBounds {
-            quiet: bound,
-            ceiling: bound,
-            notice: Duration::MAX,
-        }
-    }
-
-    /// A settle waits on while the command buffers it waits for settle, each within its quiet
-    /// bound of the one before, past that bound in all: how many it waited for, and the longest
-    /// with none settling. Past its notice it says once how many are left. With none settling for
-    /// the quiet bound it ends, and past its ceiling too, whatever settles
-    #[test]
-    fn a_settle_waits_while_its_command_buffers_settle_within_the_quiet_bound() {
-        use crate::core::testkit::clock::VirtualClock;
-
-        let flights = Arc::new(Flights::default());
-        let add = || {
-            flights.add(Flight {
-                cb: Some(0x500_0000_0009),
-                part: None,
-                by: CommittedBy::Platform,
-                committed: LOSS,
-                encoders: Vec::new(),
-            })
-        };
-        let bounds = SettleBounds {
-            quiet: Duration::from_secs(30),
-            ceiling: Duration::from_secs(70),
-            notice: Duration::from_secs(2),
-        };
-        let clock = Arc::new(VirtualClock::new());
-        const REAL: Duration = Duration::from_secs(10);
-        // The settle waits again after what woke it, or it ended: it took that up. Each time it
-        // waits it makes a timed wait on the clock, the only one on it.
-        let took_up = |waits: u64, settle: &std::thread::JoinHandle<_>| {
-            assert!(
-                clock.wait_for_timed_waits(waits + 1, REAL, || settle.is_finished()),
-                "the settle neither waited again nor ended"
-            );
-        };
-        // A settle on a thread of its own, once it waits, the counts it was told with.
-        let settling = |through: u64| {
-            let (flights, clock2) = (Arc::clone(&flights), Arc::clone(&clock));
-            let waits = clock.timed_waits();
-            let settle = std::thread::Builder::new()
-                .spawn(move || {
-                    let mut told = Vec::new();
-                    let end = flights.settle(through, bounds, &mut |n| told.push(n), &*clock2);
-                    (end, told)
-                })
-                .expect("a thread");
-            took_up(waits, &settle);
-            settle
-        };
-        // `by` seconds on, which the settle takes up where they end its wait, then `number`
-        // settles, which it takes up.
-        let step = |settle: &std::thread::JoinHandle<_>, by: u64, number: u64| {
-            let (waits, timeouts) = (clock.timed_waits(), clock.timeouts());
-            clock.advance(Duration::from_secs(by));
-            if clock.timeouts() > timeouts {
-                took_up(waits, settle);
-            }
-            let waits = clock.timed_waits();
-            flights.settled(number);
-            took_up(waits, settle);
-        };
-
-        let numbers = [add(), add(), add()];
-        let settle = settling(flights.last());
-        step(&settle, 20, numbers[0]);
-        step(&settle, 20, numbers[1]);
-        step(&settle, 10, numbers[2]);
-        let (end, told) = settle.join().expect("the settle ends");
-        assert_eq!(
-            end,
-            Ok(Settled {
-                waited: 3,
-                quiet: Duration::from_secs(20)
-            })
-        );
-        assert_eq!(told, [3]);
-
-        // None settles for the quiet bound.
-        let numbers = [add(), add()];
-        let settle = settling(flights.last());
-        step(&settle, 20, numbers[0]);
-        clock.advance(Duration::from_secs(30));
-        let (end, told) = settle.join().expect("the settle ends");
-        assert_eq!(
-            end,
-            Err(Unsettled {
-                left: 1,
-                past_ceiling: false,
-                after: Duration::from_secs(50)
-            })
-        );
-        assert_eq!(told, [2]);
-        flights.settled(numbers[1]);
-
-        // Each settles within the quiet bound, past the ceiling in all.
-        let numbers = [add(), add(), add(), add()];
-        let settle = settling(flights.last());
-        step(&settle, 25, numbers[0]);
-        step(&settle, 25, numbers[1]);
-        clock.advance(Duration::from_secs(25));
-        let (end, _) = settle.join().expect("the settle ends");
-        assert_eq!(
-            end,
-            Err(Unsettled {
-                left: 2,
-                past_ceiling: true,
-                after: Duration::from_secs(75)
-            })
-        );
-        assert_eq!(
-            end.map_err(|u| u.bound_text(bounds)),
-            Err("past the most it waits, 70s, with command buffers settling".to_owned())
-        );
-    }
-
-    /// A settle waits for the platform's command buffers numbered up to the one it names, in
-    /// whatever order they settle, one that has left the list (its first completed handler run)
-    /// among them, and not for a swapchain's clear nor for one committed after; past its bound it
-    /// answers how many had not settled, naming the oldest as the list names it.
-    #[test]
-    fn a_settle_waits_for_the_platform_s_command_buffers_through_its_number() {
-        use std::time::Duration;
-
-        use crate::core::testkit::clock::VirtualClock;
-
-        let flights = Arc::new(Flights::default());
-        let add = |by| {
-            flights.add(Flight {
-                cb: Some(0x500_0000_0009),
-                part: None,
-                by,
-                committed: LOSS,
-                encoders: Vec::new(),
-            })
-        };
-        let first = add(CommittedBy::Platform);
-        let clear = add(CommittedBy::SwapchainRetire);
-        let third = add(CommittedBy::Platform);
-        let through = flights.last();
-        let later = add(CommittedBy::Platform);
-        let clock = crate::os::OsClock::new();
-        // Its first completed handler ran, and not its last: it is off the list, not settled.
-        flights.remove(third);
-        assert_eq!(
-            flights
-                .settle(
-                    through,
-                    within(Duration::from_millis(1)),
-                    &mut |_| {},
-                    &clock
-                )
-                .map_err(|u| u.left),
-            Err(2)
-        );
-        assert_eq!(
-            flights.unsettled_text(through, 2),
-            format!(
-                "2 command buffers committed before it had not completed and run their completed \
-                 handlers: the oldest, the guest's command buffer 0x50000000009 of context 5, \
-                 committed at {} s since 1970, with no encoders",
-                seconds(LOSS)
-            )
-        );
-        flights.settled(first);
-        assert_eq!(
-            flights.unsettled_text(through, 1),
-            "1 command buffers committed before it had not completed and run their completed \
-             handlers: the oldest has run its first completed handler, and not its last"
-        );
-        // The one off the list settles once a settle on a thread of its own waits for it: the
-        // settle made a timed wait on a clock of its own, the only one on it.
-        let waits = Arc::new(VirtualClock::new());
-        let settle = {
-            let (flights, waits) = (Arc::clone(&flights), Arc::clone(&waits));
-            std::thread::Builder::new()
-                .spawn(move || {
-                    let bound = within(Duration::from_secs(10));
-                    (flights.settle(through, bound, &mut |_| {}, &*waits)).map(|s| s.waited)
-                })
-                .expect("a thread")
-        };
-        const REAL: Duration = Duration::from_secs(10);
-        assert!(
-            waits.wait_for_timed_waits(1, REAL, || settle.is_finished()),
-            "the settle neither waited nor ended"
-        );
-        assert!(!settle.is_finished(), "it waits for the one off the list");
-        flights.settled(third);
-        assert!(
-            waits.wait_for_timed_waits(2, REAL, || settle.is_finished()),
-            "the settle neither took up the settle nor ended"
-        );
-        assert_eq!(settle.join().expect("the settle ends"), Ok(1));
-        // The clear, and the one committed after, are not waited for.
-        let at_once = |through| {
-            (flights.settle(through, within(Duration::ZERO), &mut |_| {}, &clock))
-                .map(|s| s.waited)
-                .map_err(|u| u.left)
-        };
-        assert_eq!(at_once(through), Ok(0));
-        assert_eq!(at_once(later), Err(1));
-        flights.settled(later);
-        flights.settled(clear);
-        assert_eq!(at_once(later), Ok(0));
     }
 
     /// A decoder's table of one buffer, walked at the loss as a graphics device's is

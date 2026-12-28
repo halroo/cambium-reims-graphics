@@ -1,6 +1,4 @@
-//! [`Encoded`]: what an encoder's `encode` did with one command, recorded it or not, which every
-//! caller takes. The blit encoder answers it ([`super::blit::BlitEncoder::encode`]); it names no
-//! encoder of its own, so another encoder's commands may answer it too.
+//! [`Encoded`]: what an encoder operation did with one command, recorded it or not.
 
 use super::types::NilDefault;
 

@@ -115,7 +115,7 @@ fn writer() -> Option<&'static Writer> {
 
 /// Makes `writer` the process's, and starts its thread; `false` where the process chose its file
 /// already.
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(test)]
 fn install(writer: Option<Writer>) -> bool {
     if WRITER.set(writer).is_err() {
         return false;
@@ -129,7 +129,7 @@ fn install(writer: Option<Writer>) -> bool {
 /// Writes events to the file at `path`, created afresh, in place of the one the variable names,
 /// for a test of a site's events; `false` where the process chose its file already (nextest runs
 /// each test in a process of its own). The clock is still the one installed ([`set_clock`]).
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(test)]
 pub fn to_file(path: &std::path::Path) -> bool {
     install(open(path.as_os_str()))
 }

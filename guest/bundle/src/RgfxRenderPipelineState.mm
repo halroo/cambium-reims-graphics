@@ -16,20 +16,8 @@
 #import "RgfxMetalError.h"
 #import "RgfxTexture.h" // rgfxAppleGPU
 
-#include "RgfxKnownPipelines.hpp"
-#include "RgfxReplyReader.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
-
-// The reflection-fill entry the reader's handler calls (defined below); declared here
-// so the lambda in rgfxRegisterWithReplyReader: sees its signature.
-@interface RgfxRenderPipelineState ()
-- (void)rgfxFillReflection:(const RgfxPipelineReply *)r;
-// A create posted without waiting takes `known`, the equal create's reflection, at once, and
-// later its own answer.
-- (void)rgfxTakeKnown:(const RgfxPipelineReflection &)known;
-- (void)rgfxTakeAnswer:(const RgfxPipelineReflection *)r;
-@end
 
 namespace {
 
@@ -266,19 +254,11 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 
 @implementation RgfxRenderPipelineState {
 	uint64_t _seqno;
-	// What the descriptor asked that the pipeline answers.
 	BOOL _supportIndirectCommandBuffers;
-	// The host's reflection, filled once RGFX_EVT_PIPELINE_REFLECTION for `_seqno`
-	// arrives through the reply reader; until then `_haveReflection` is NO and the
-	// getters answer documented placeholders.
 	RgfxPipelineReflection _reflection;
 	BOOL _haveReflection;
-	// Its functions' arguments; null where unknown.
 	std::shared_ptr<const RgfxAirFunction> _vertexAir;
 	std::shared_ptr<const RgfxAirFunction> _fragmentAir;
-	// A mesh render pipeline's: its object and mesh functions' arguments (none for a vertex and
-	// fragment pipeline), whether it has an object function, the sizes its descriptor required,
-	// and the stages' limits its answer carried (`_haveMeshLimits`).
 	BOOL _mesh;
 	std::shared_ptr<const RgfxAirFunction> _objectAir;
 	std::shared_ptr<const RgfxAirFunction> _meshAir;
@@ -286,17 +266,9 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	MTLSize _requiredMesh;
 	RgfxMeshPipelineReflection _meshLimits;
 	BOOL _haveMeshLimits;
-	// A keyed create's key, and the known pipelines its answer is kept in once accepted, until
-	// it registers; a create posted without waiting has its own answer to wait for.
-	std::shared_ptr<RgfxKnownPipelines> _known;
-	RgfxPipelineKey _key;
-	BOOL _deferred;
-	RgfxPipelineAnswer _answer;
-	NSInteger _textureWriteRoundingMode; // the descriptor's (MTLRenderPipelineDescriptorSPI)
+	NSInteger _textureWriteRoundingMode;
 }
 
-// The host drops the pipeline as the app lets it go, after any command buffer that names it (each
-// keeps it while it runs).
 - (void)dealloc
 {
 	[self rgfxRetireThen:nullptr];
@@ -305,19 +277,6 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 + (instancetype)renderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                            device:(id<MTLDevice>)device
                                        serializer:(RgfxSerializer *)serializer
-                                            error:(__autoreleasing NSError **)error
-{
-	return [self renderPipelineStateWithDescriptor:descriptor
-	                                        device:device
-	                                    serializer:serializer
-	                                         known:nullptr
-	                                         error:error];
-}
-
-+ (instancetype)renderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
-                                           device:(id<MTLDevice>)device
-                                       serializer:(RgfxSerializer *)serializer
-                                            known:(std::shared_ptr<RgfxKnownPipelines>)known
                                             error:(__autoreleasing NSError **)error
 {
 	if (serializer == nullptr) {
@@ -471,13 +430,12 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	p.vertex_attributes = attributes.empty() ? nullptr : attributes.data();
 	p.vertex_attribute_count = static_cast<uint32_t>(attributes.size());
 
-	RgfxPipelinePost post;
-	post.known = known.get();
-	RgfxCreated created = serializer->createRenderPipeline(p, &post);
-	if (!created.posted) {
+	RgfxPipelineReflection refl = {};
+	RgfxCreated created = serializer->createRenderPipelineDirect(p, &refl);
+	if (!created.posted || refl.status == RGFX_PIPELINE_REFUSED) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorRingFull,
-			                       @"render pipeline: create did not fit the ring");
+			*error = RgfxMakeError(RgfxMetalErrorRefused,
+			                       @"pipeline: the device refused the pipeline");
 		return nil;
 	}
 	if (error)
@@ -492,12 +450,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		[state rgfxTakeRoundingOf:descriptor];
 		state->_vertexAir = stageArguments(descriptor.vertexFunction);
 		state->_fragmentAir = stageArguments(descriptor.fragmentFunction);
-		if (post.deferred) {
-			[state rgfxTakeKnown:post.reflection];
-		} else if (post.keyed) {
-			state->_known = known;
-			state->_key = post.key;
-		}
+		state->_reflection = refl;
+		state->_haveReflection = YES;
 	}
 	return state;
 }
@@ -668,11 +622,13 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		         descriptor.requiredThreadsPerMeshThreadgroup);
 	}
 
-	RgfxCreated created = serializer->createMeshRenderPipeline(p);
-	if (!created.posted) {
+	RgfxPipelineReflection refl = {};
+	RgfxMeshPipelineReflection meshLimits = {};
+	RgfxCreated created = serializer->createMeshRenderPipelineDirect(p, &refl, &meshLimits);
+	if (!created.posted || refl.status == RGFX_PIPELINE_REFUSED) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorRingFull,
-			                       @"render pipeline: create did not fit the ring");
+			*error = RgfxMakeError(RgfxMetalErrorRefused,
+			                       @"pipeline: the device refused the pipeline");
 		return nil;
 	}
 	if (error)
@@ -695,6 +651,10 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 			state->_requiredObject = descriptor.requiredThreadsPerObjectThreadgroup;
 			state->_requiredMesh = descriptor.requiredThreadsPerMeshThreadgroup;
 		}
+		state->_reflection = refl;
+		state->_haveReflection = YES;
+		state->_meshLimits = meshLimits;
+		state->_haveMeshLimits = YES;
 	}
 	return state;
 }
@@ -713,19 +673,9 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		                   "none: the host's pipeline rounds as its default)");
 }
 
-- (void)rgfxTakeKnown:(const RgfxPipelineReflection &)known
-{
-	_reflection = known;
-	_reflection.header.seqno = _seqno;
-	_reflection.obj_id = self.rgfxObjId;
-	_reflection.gpu_resource_id = 0; // its own, which gpuResourceID waits for
-	_haveReflection = YES;
-	_deferred = YES;
-}
-
 - (BOOL)rgfxDeferred
 {
-	return _deferred;
+	return NO;
 }
 
 - (std::shared_ptr<const RgfxAirFunction>)rgfxVertexAirFunction
@@ -777,60 +727,6 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	return _seqno;
 }
 
-- (void)rgfxRegisterWithReplyReader:(RgfxReplyReader *)reader
-{
-	if (reader == nullptr) {
-		return;
-	}
-	// Weak capture: if the caller releases this state before its reflection arrives,
-	// the one-shot handler is a no-op (the reflection is then moot).
-	__weak RgfxRenderPipelineState *weakSelf = self;
-	if (_deferred) {
-		// Its own answer: the resource ID gpuResourceID waits for.
-		reader->expectReflection(_seqno, [weakSelf](const RgfxPipelineReflection &r) {
-			RgfxRenderPipelineState *strongSelf = weakSelf;
-			if (strongSelf != nil)
-				[strongSelf rgfxTakeAnswer:&r];
-		});
-		return;
-	}
-	// A keyed create's answer is kept once the device accepted it, so equal creates need not wait.
-	std::shared_ptr<RgfxKnownPipelines> known = std::move(_known);
-	const RgfxPipelineKey key = _key;
-	reader->expectReflection(_seqno, [weakSelf, known, key](const RgfxPipelineReply &r) {
-		if (known)
-			known->learn(key, r);
-		RgfxRenderPipelineState *strongSelf = weakSelf;
-		if (strongSelf != nil) {
-			[strongSelf rgfxFillReflection:&r];
-		}
-	});
-}
-
-// A create posted without waiting: its own answer, whose resource ID gpuResourceID answers. A
-// refusal (the platform could not make the pipeline, its descriptor though equal to an accepted
-// one's) shows only there, as 0, and in the command buffers that name it.
-- (void)rgfxTakeAnswer:(const RgfxPipelineReflection *)r
-{
-	_answer.take(*r);
-	static char site;
-	if (r->status != RGFX_PIPELINE_OK && rgfxLogFirst(&site, r->status))
-		rgfxLogLine(@"RGFX: the device refused render pipeline %llu, made as an equal one it accepted",
-		            static_cast<unsigned long long>(self.rgfxObjId));
-}
-
-// Stores the host's reflection, and a mesh render pipeline's limits after it; the getters below
-// then report them.
-- (void)rgfxFillReflection:(const RgfxPipelineReply *)r
-{
-	_reflection = *r;
-	_haveReflection = YES;
-	if (r->hasMesh) {
-		_meshLimits = r->mesh;
-		_haveMeshLimits = YES;
-	}
-}
-
 - (BOOL)rgfxRefused
 {
 	return _haveReflection && _reflection.status == RGFX_PIPELINE_REFUSED;
@@ -873,18 +769,10 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 
 - (MTLResourceID)gpuResourceID
 {
-	if (_deferred) {
-		RgfxSerializer *serializer = [self serializer];
-		const uint64_t seqno = _seqno;
-		return (MTLResourceID){ _answer.resourceId([serializer, seqno] {
-			if (serializer != nullptr)
-				serializer->awaitAnswer(seqno);
-		}) };
-	}
 	if (_haveReflection) {
 		return (MTLResourceID){ _reflection.gpu_resource_id };
 	}
-	return (MTLResourceID){0}; // 0 until the reflection reply carries the real id
+	return (MTLResourceID){0};
 }
 
 // --- what the create asked ----------------------------------------------------------

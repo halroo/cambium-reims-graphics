@@ -35,9 +35,7 @@
 
 #include "RgfxAirArguments.hpp"
 #include "RgfxFunctionConstants.hpp"
-#include "RgfxLibraryStream.hpp"
 #include "RgfxMetallibWriter.hpp"
-#include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
 
@@ -554,32 +552,6 @@ static bool rgfxMetallibIsDynamic(const uint8_t *bytes, size_t length)
 	if (!found.posted || found.status != RGFX_STATUS_OK)
 		return nil;
 	return [self rgfxLibraryWithObjId:found.obj_id
-	                            bytes:bytes
-	                           length:length
-	                              key:key
-	                           device:device
-	                       serializer:serializer];
-}
-
-+ (instancetype)libraryStreamingBytes:(const void *)bytes
-                              length:(NSUInteger)length
-                                 key:(const uint8_t *)key
-                              region:(RgfxRegion *)region
-                              device:(id<MTLDevice>)device
-                          serializer:(RgfxSerializer *)serializer
-                              status:(uint32_t *)status
-{
-	*status = kRgfxNoAnswer;
-	if (serializer == nullptr || region == nullptr || bytes == nullptr || length == 0) {
-		return nil;
-	}
-	RgfxObjId objId = 0;
-	if (!rgfxStreamLibrary(*region, *serializer, static_cast<const uint8_t *>(bytes), length, key,
-	                       &objId, status) ||
-	    !rgfxMade(*status)) {
-		return nil;
-	}
-	return [self rgfxLibraryWithObjId:objId
 	                            bytes:bytes
 	                           length:length
 	                              key:key

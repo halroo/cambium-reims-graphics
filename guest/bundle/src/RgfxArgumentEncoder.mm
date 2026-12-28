@@ -14,58 +14,25 @@
 #include <mutex>
 #include <vector>
 
-#include "RgfxRegion.hpp"
-#include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
+#include "RgfxSerializer.hpp"
 
 namespace {
 
-/// The first block the host's answer is asked into: a layout of 80 members.
-constexpr uint64_t kFirstReplyBlock = 4096;
-/// The largest answer asked for: a layout of about 87,000 members.
-constexpr uint64_t kMaxReplyBlock = 4u << 20;
-
-/// The host's layout of one query, posted by `post` into a block of `region` (`post` answers the
-/// device's status): asked again, once, into a block of the size the host says it needs where
-/// the first is too small. Null where no layout comes back.
-template <typename Post>
-std::shared_ptr<const RgfxArgLayout> hostLayout(RgfxRegion *region, Post post, const char **why)
+std::shared_ptr<const RgfxArgLayout> parseLayoutStatus(uint32_t status,
+                                                       const std::vector<uint8_t> &bytes,
+                                                       const char **why)
 {
-	uint64_t size = kFirstReplyBlock;
-	for (int attempt = 0; attempt < 2; attempt++) {
-		RgfxRegion::Block block = region->allocate(size);
-		if (!block.ok) {
-			*why = "no region block for the answer";
-			return nullptr;
-		}
-		const uint32_t status = post(block.offset, size);
-		std::vector<uint8_t> bytes;
-		if (status == RGFX_STATUS_OK || status == RGFX_STATUS_TOO_SMALL) {
-			const uint64_t n = status == RGFX_STATUS_OK ? size : sizeof(uint64_t);
-			bytes.resize(static_cast<size_t>(n));
-			for (uint64_t i = 0; i < n; i++)
-				bytes[static_cast<size_t>(i)] = block.ptr[i];
-		}
-		region->release(block.offset);
-		if (status == RGFX_STATUS_OK) {
-			auto layout = RgfxArgLayout::parse(bytes.data(), bytes.size());
-			if (!layout)
-				*why = "the device's answer is not whole";
-			return layout;
-		}
-		if (status != RGFX_STATUS_TOO_SMALL) {
-			*why = status == kRgfxNoAnswer ? "no answer came back" : "the device refused it";
-			return nullptr;
-		}
-		uint64_t needed = 0;
-		std::memcpy(&needed, bytes.data(), sizeof(needed));
-		if (needed <= size || needed > kMaxReplyBlock) {
-			*why = "the device's answer does not fit any block";
-			return nullptr;
-		}
-		size = (needed + 4095) & ~uint64_t(4095);
+	if (status == RGFX_STATUS_OK) {
+		auto layout = RgfxArgLayout::parse(bytes.data(), bytes.size());
+		if (!layout)
+			*why = "the device's answer is not whole";
+		return layout;
 	}
-	*why = "the device's answer does not fit the block it asked for";
+	if (status == RGFX_STATUS_TOO_SMALL)
+		*why = "the device's answer does not fit the buffer";
+	else
+		*why = status == kRgfxNoAnswer ? "no answer came back" : "the device refused it";
 	return nullptr;
 }
 
@@ -193,16 +160,11 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 }
 
 + (instancetype)encoderOfArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
-                            region:(RgfxRegion *)region
                             device:(id<MTLDevice>)device
                         serializer:(RgfxSerializer *)serializer
 {
-	if (region == nullptr || serializer == nullptr || arguments.count > UINT32_MAX) {
-		static char site;
-		if (rgfxLogFirst(&site))
-			rgfxLogLine(@"RGFX: newArgumentEncoderWithArguments: no encoder: no device region");
+	if (serializer == nullptr || arguments.count > UINT32_MAX)
 		return nil;
-	}
 	std::vector<RgfxArgumentDescriptor> wire(arguments.count);
 	for (NSUInteger i = 0; i < arguments.count; i++) {
 		if (!wireDescriptor(arguments[i], &wire[i])) {
@@ -214,15 +176,11 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 			return nil;
 		}
 	}
+	std::vector<uint8_t> bytes;
+	const uint32_t status = serializer->queryArgumentLayoutOfDescriptors(
+	    wire.data(), static_cast<uint32_t>(wire.size()), bytes);
 	const char *why = "";
-	auto layout = hostLayout(
-	    region,
-	    [&](uint64_t offset, uint64_t length) {
-		    return serializer
-		    ->argumentLayoutOfDescriptors(wire.data(), static_cast<uint32_t>(wire.size()), offset,
-		                                  length);
-	    },
-	    &why);
+	auto layout = parseLayoutStatus(status, bytes, &why);
 	if (!layout) {
 		static char site;
 		if (rgfxLogFirst(&site, rgfxLogKindOf(why)))
@@ -235,14 +193,9 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 
 + (instancetype)encoderOfFunction:(RgfxFunction *)function
                       bufferIndex:(NSUInteger)bufferIndex
-                           region:(RgfxRegion *)region
                            device:(id<MTLDevice>)device
                        serializer:(RgfxSerializer *)serializer
 {
-	// Where the function's AIR declares no buffer at the index, both x86 Macs end the process
-	// with these words, and where it declares a plain one, both make an encoder of no arguments,
-	// 0 bytes long (the AMD 5300M and the Intel 630 under macOS 26.7.1: oracle_bundle
-	// argbuf.index.5 and .1). Only an argument buffer's layout is the host's.
 	switch (bufferAt(function, bufferIndex)) {
 	case BufferAt::None:
 		RgfxMetalAssertionFailed(
@@ -255,25 +208,15 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	case BufferAt::ArgumentBuffer:
 		break;
 	}
-	if (region == nullptr || serializer == nullptr || bufferIndex > UINT32_MAX ||
-	    function.rgfxLibraryObjId == RGFX_OBJ_NONE) {
-		static char site;
-		if (rgfxLogFirst(&site))
-			rgfxLogLine(@"RGFX: newArgumentEncoderWithBufferIndex:%lu: no encoder: no device region or "
-			            @"library",
-			            static_cast<unsigned long>(bufferIndex));
+	if (serializer == nullptr || bufferIndex > UINT32_MAX ||
+	    function.rgfxLibraryObjId == RGFX_OBJ_NONE)
 		return nil;
-	}
+	std::vector<uint8_t> bytes;
+	const uint32_t status = serializer->queryArgumentLayoutOfFunction(
+	    function.rgfxLibraryObjId, function.rgfxEntryPointUTF8, function.rgfxConstants,
+	    function.rgfxConstantCount, static_cast<uint32_t>(bufferIndex), bytes);
 	const char *why = "";
-	auto layout = hostLayout(
-	    region,
-	    [&](uint64_t offset, uint64_t length) {
-		    return serializer
-		    ->argumentLayoutOfFunction(function.rgfxLibraryObjId, function.rgfxEntryPointUTF8,
-		                               function.rgfxConstants, function.rgfxConstantCount,
-		                               static_cast<uint32_t>(bufferIndex), offset, length);
-	    },
-	    &why);
+	auto layout = parseLayoutStatus(status, bytes, &why);
 	if (!layout) {
 		static char site;
 		if (rgfxLogFirst(&site, rgfxLogKindOf(why)))
@@ -285,21 +228,21 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 }
 
 + (instancetype)encoderOfBinding:(id<MTLBufferBinding>)binding
-                          region:(RgfxRegion *)region
                           device:(id<MTLDevice>)device
                       serializer:(RgfxSerializer *)serializer
 {
 	if (binding == nil || binding.type != MTLBindingTypeBuffer ||
 	    ![(id)binding conformsToProtocol:@protocol(MTLBufferBinding)] ||
-	    binding.bufferDataType != MTLDataTypeStruct || !binding.bufferPointerType.elementIsArgumentBuffer)
-		return nil; // no argument buffer: the AMD 5300M answers nil (oracle_bundle argbuf.binding.plain)
+	    binding.bufferDataType != MTLDataTypeStruct ||
+	    !binding.bufferPointerType.elementIsArgumentBuffer)
+		return nil;
 	if (RgfxFunction *function = notedFunction(binding))
 		return [self encoderOfFunction:function
 		                   bufferIndex:binding.index
-		                        region:region
 		                        device:device
 		                    serializer:serializer];
-	NSArray<MTLArgumentDescriptor *> *arguments = RgfxDescriptorsOfArguments(binding.bufferStructType);
+	NSArray<MTLArgumentDescriptor *> *arguments =
+	    RgfxDescriptorsOfArguments(binding.bufferStructType);
 	if (arguments == nil) {
 		static char site;
 		if (rgfxLogFirst(&site))
@@ -308,7 +251,7 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 			            binding.name);
 		return nil;
 	}
-	return [self encoderOfArguments:arguments region:region device:device serializer:serializer];
+	return [self encoderOfArguments:arguments device:device serializer:serializer];
 }
 
 - (std::shared_ptr<const RgfxArgLayout>)rgfxLayout

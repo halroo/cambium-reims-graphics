@@ -14,13 +14,10 @@
 //!   refusal of that key starts no fill: it is answered that end at once. So no stage is filled
 //!   twice in a process's run, whatever its fill ended with, and nothing loops between a refusal
 //!   and a fill. A cancelled fill keeps nothing: the next refusal starts its stage's fill again.
-//! - **Nothing waits but a hold.** [`StageFills::fill`] returns at once. A walk's dispatch waits
-//!   for its fill ([`Fill::wait`]); a make is made again at its fill's end ([`Fill::on_end`]); a
-//!   make ahead waits for nothing.
-//! - **A make's refusal hands its fill out.** A make refused for a stage not in the store notes
-//!   the fill it asked for ([`refused_for`]) for the [`making`] it runs in, and answers its
-//!   refusal as before: the make's caller, which [`making`] answers the fill, makes it again at
-//!   that fill's end.
+//! - **One retry per distinct stage.** [`StageFills::fill`] returns at once. A make or dispatch
+//!   waits for each missing stage in turn ([`retry_unfilled`]). A make ahead waits for nothing.
+//! - **A make reports its first fill.** [`refused_for`] notes the first fill for any surrounding
+//!   [`making`], even if the make needs more stages before it succeeds.
 //! - **A refusal says its fill's end.** A dispatch [`held`] did not make answers its refusal with
 //!   how its stage's fill ended ([`Refused`]), which its platform answers by: on the rt platform,
 //!   a dispatch whose fill failed or breached is skipped, and its command buffer fails.
@@ -36,7 +33,7 @@
 //!   Dropping the fills closes them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -388,26 +385,20 @@ impl<K> Drop for StageFills<K> {
     }
 }
 
-/// What [`held`] answers for a call it did not make: the refusal that stands, and how the fill
-/// of the stage the call's first refusal named ended.
+/// What [`held`] answers for a call it did not make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused<E> {
-    /// The refusal that stands: the first, or the second where the fill filled the store.
+    /// The final refusal.
     pub error: E,
-    /// How the stage's fill ended; `None` where the first refusal named no stage.
+    /// How the last fill ended, or `None` if the call needed no fill.
     pub fill: Option<FillEnd>,
 }
 
-/// A platform call that a stage's fill holds, a dispatch: `attempt`; where it refuses for a stage
-/// whose compile is not in the store (`stage_of` names the stage), the wait for that stage's fill
-/// ([`StageFills::fill`]), then, where the fill filled the store, `attempt` once more, whose
-/// answer stands. Otherwise the first refusal stands: after a breach, a failed or a cancelled
-/// fill, and at once for a stage whose fill ended before. A refusal says how the fill ended
-/// ([`Refused`]).
+/// Runs a dispatch, waiting for any missing stages through the thread's holder.
 pub fn held<K, T, E>(
     fills: &StageFills<K>,
     mut attempt: impl FnMut() -> Result<T, E>,
-    stage_of: impl FnOnce(&E) -> Option<K>,
+    stage_of: impl FnMut(&E) -> Option<K>,
 ) -> Result<T, Refused<E>>
 where
     K: Eq + Hash + Clone + Send + 'static,
@@ -416,28 +407,49 @@ where
         Ok(answer) => return Ok(answer),
         Err(refused) => refused,
     };
-    let Some(stage) = stage_of(&refused) else {
-        return Err(Refused {
-            error: refused,
-            fill: None,
-        });
-    };
-    let fill = fills.fill(stage, Site::Dispatch);
-    if fill.end().is_none() {
-        hold(&mut || {
-            fill.wait();
-        });
+    retry_unfilled(fills, Site::Dispatch, refused, attempt, stage_of)
+}
+
+/// One make can need both whole and partial threadgroups. A dispatch can also lower new
+/// content before it asks for its own variant. Retry after each distinct successful fill.
+/// A repeated key means no progress, even if the device remembers a successful fill of it.
+#[cold]
+pub(crate) fn retry_unfilled<K, T, E>(
+    fills: &StageFills<K>,
+    site: Site,
+    mut error: E,
+    mut retry: impl FnMut() -> Result<T, E>,
+    mut stage_of: impl FnMut(&E) -> Option<K>,
+) -> Result<T, Refused<E>>
+where
+    K: Eq + Hash + Clone + Send + 'static,
+{
+    let mut tried = HashSet::new();
+    let mut last = None;
+    while let Some(key) = stage_of(&error) {
+        if !tried.insert(key.clone()) {
+            break;
+        }
+        let fill = fills.fill(key, site);
+        match site {
+            Site::Make => refused_for(&fill),
+            Site::MakeAhead => break,
+            Site::Dispatch if fill.end().is_none() => hold(&mut || {
+                fill.wait();
+            }),
+            Site::Dispatch => {}
+        }
+        let end = fill.wait();
+        last = Some(end);
+        if end != FillEnd::Filled {
+            break;
+        }
+        match retry() {
+            Ok(answer) => return Ok(answer),
+            Err(next) => error = next,
+        }
     }
-    // Ended already, unless the holder did not run the wait.
-    let end = fill.wait();
-    let after_fill = |error| Refused {
-        error,
-        fill: Some(end),
-    };
-    match end {
-        FillEnd::Filled => attempt().map_err(after_fill),
-        FillEnd::Breached | FillEnd::Failed | FillEnd::Cancelled => Err(after_fill(refused)),
-    }
+    Err(Refused { error, fill: last })
 }
 
 /// What runs a thread's waits for a fill ([`hold`]): it calls the wait it is given, once, and may
@@ -766,9 +778,94 @@ mod tests {
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
     }
 
-    /// A call refused for a stage waits for the stage's fill, and is made once more after the
-    /// fill filled the store, whose answer stands: a second refusal is not waited for again, and
-    /// says the fill filled.
+    /// A make can discover its second main pipeline only after the first one is filled.
+    #[test]
+    fn a_make_fills_distinct_stages_in_order() {
+        let sites = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&sites);
+        let fills = StageFills::new(Box::new(move |&key, site, done| {
+            started.lock().push((key, site));
+            done.end(FillEnd::Filled);
+            Box::new(|| {})
+        }));
+        let mut retries = [Err(8_u32), Ok(42)].into_iter();
+        let (answer, first) = making(|| {
+            retry_unfilled(
+                &fills,
+                Site::Make,
+                7,
+                || retries.next().unwrap(),
+                |&key| Some(key),
+            )
+        });
+        assert_eq!(answer, Ok(42));
+        assert_eq!(first.unwrap().end(), Some(FillEnd::Filled));
+        assert_eq!(*sites.lock(), [(7, Site::Make), (8, Site::Make)]);
+    }
+
+    /// A previous success can be remembered even when its cache entry is no longer present.
+    #[test]
+    fn a_dispatch_stops_when_a_stage_recurs_after_another_fill() {
+        let fake = Fake::default();
+        let fills = fake.fills();
+        for key in [7, 8] {
+            let _ = fills.fill(key, Site::MakeAhead);
+            fake.end(FillEnd::Filled);
+        }
+        let mut attempts = [Err::<(), _>(7), Err(8), Err(7)].into_iter();
+        let answer = held(&fills, || attempts.next().unwrap(), |&key| Some(key));
+        assert_eq!(
+            answer,
+            Err(Refused {
+                error: 7,
+                fill: Some(FillEnd::Filled)
+            })
+        );
+        assert_eq!(attempts.len(), 0);
+        assert_eq!(fake.starts(), 2);
+    }
+
+    /// The last refusal and its fill's outcome reach the caller without another attempt.
+    #[test]
+    fn a_second_stage_failure_stops_retries() {
+        for end in [FillEnd::Failed, FillEnd::Breached, FillEnd::Cancelled] {
+            let fills = StageFills::new(Box::new(move |&key, _, done| {
+                done.end(if key == 7 { FillEnd::Filled } else { end });
+                Box::new(|| {})
+            }));
+            let mut attempts = [Err::<(), _>(7), Err(8)].into_iter();
+            let answer = held(&fills, || attempts.next().unwrap(), |&key| Some(key));
+            assert_eq!(
+                answer,
+                Err(Refused {
+                    error: 8,
+                    fill: Some(end)
+                })
+            );
+            assert_eq!(attempts.len(), 0);
+        }
+    }
+
+    /// A different kind of refusal after a successful fill is the caller's own error.
+    #[test]
+    fn a_non_stage_refusal_after_a_fill_stands() {
+        let fake = Fake::default();
+        let fills = fake.fills();
+        let _ = fills.fill(7, Site::Make);
+        fake.end(FillEnd::Filled);
+        let mut attempts = [Err::<(), _>(Some(7)), Err(None)].into_iter();
+        let answer = held(&fills, || attempts.next().unwrap(), |&key| key);
+        assert_eq!(
+            answer,
+            Err(Refused {
+                error: None,
+                fill: Some(FillEnd::Filled)
+            })
+        );
+        assert_eq!(fake.starts(), 1);
+    }
+
+    /// A second refusal for the same stage is final and says that its fill succeeded.
     #[test]
     fn a_held_call_is_made_again_once_after_its_fill() {
         let fake = Fake::default();

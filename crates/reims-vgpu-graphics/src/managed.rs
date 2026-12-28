@@ -1,13 +1,13 @@
-//! The linear layout of a `Managed` texture's CPU copy ([`RgfxManagedTextureCreate`]), which the
-//! guest's bundle (`guest/bundle/src/RgfxManagedLayout.hpp`) and the host each compute from the
-//! create's fields alone, so neither tells the other where a level or a slice lies.
+//! The linear layout of a `Managed` texture's CPU copy, which the guest's bundle
+//! (`guest/bundle/src/RgfxManagedLayout.hpp`) and `reims-unixlib` each compute from the texture
+//! descriptor and block geometry alone.
 //!
 //! Every level in order; each level its slices in order (the array's elements, six faces a cube);
 //! each slice its images (the level's depth, for a 3D texture; else one); each image its rows of
 //! texel blocks, each row's bytes rounded up to [`RGFX_MANAGED_ROW_ALIGN`]. Both tests hold the
 //! same cases.
 
-use crate::wire::{RGFX_MANAGED_ROW_ALIGN, RgfxManagedTextureCreate, RgfxTextureDescriptor};
+use crate::wire::{RGFX_MANAGED_ROW_ALIGN, RgfxTextureDescriptor};
 
 /// `MTLTextureTypeCube`.
 const TEXTURE_TYPE_CUBE: u32 = 5;
@@ -33,7 +33,7 @@ pub struct LevelLayout {
     pub bytes_per_slice: u64,
 }
 
-/// A CPU copy's layout ([`LinearLayout::of`]).
+/// A CPU copy's layout ([`LinearLayout::new`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearLayout {
     levels: Vec<LevelLayout>,
@@ -111,16 +111,6 @@ impl LinearLayout {
             block: [bw, bh],
             size: offset,
         })
-    }
-
-    /// The layout a `MANAGED_TEXTURE_CREATE` names.
-    pub fn of(create: &RgfxManagedTextureCreate) -> Option<LinearLayout> {
-        LinearLayout::new(
-            &create.desc,
-            create.bytes_per_block,
-            create.block_width,
-            create.block_height,
-        )
     }
 
     /// Level `level`, where the texture has it.

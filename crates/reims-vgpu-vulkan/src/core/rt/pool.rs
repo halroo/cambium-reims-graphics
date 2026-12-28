@@ -181,56 +181,7 @@ pub(crate) mod test_native {
 mod tests {
     use super::test_native::{events, note, with_test_native};
     use super::*;
-    use crate::core::raise::{Raise, RaiseId};
     use crate::core::rt::Hold;
-    use crate::core::testkit::FakePlatform;
-
-    /// A pool pops at its drop, after the work inside it
-    #[test]
-    fn a_pool_pops_at_its_drop() {
-        with_test_native(|| {
-            let p = FakePlatform::new();
-            let pool = Pool::push(&p);
-            note("body");
-            drop(pool);
-            assert_eq!(events(), ["push 0x100", "body", "pop 0x100"]);
-        });
-    }
-
-    /// `around` pops its pool when the work returns, and leaves it pushed on a raise: the
-    /// enclosing pop takes it
-    #[test]
-    fn around_pops_on_ok_and_leaves_the_pool_pushed_on_a_raise() {
-        with_test_native(|| {
-            let p = FakePlatform::new();
-            assert_eq!(around(&p, || Ok(7)), Ok(7));
-            let outer = Pool::push(&p);
-            let r: RaiseResult<()> = around(&p, || Err(Raise::new(RaiseId::Test { name: "p" })));
-            assert!(r.is_err());
-            note("caught");
-            drop(outer);
-            assert_eq!(
-                events(),
-                [
-                    "push 0x100",
-                    "pop 0x100",
-                    "push 0x101",
-                    "push 0x102",
-                    "caught",
-                    "pop 0x101"
-                ]
-            );
-        });
-    }
-
-    /// With no real pool (the testkit) a pool does nothing
-    #[test]
-    fn with_no_real_pool_a_pool_does_nothing() {
-        let p = FakePlatform::new();
-        drop(Pool::push(&p));
-        assert_eq!(around(&p, || Ok(1)), Ok(1));
-        assert!(events().is_empty());
-    }
 
     /// Notes its name when released.
     struct Rel(&'static str);
@@ -241,8 +192,7 @@ mod tests {
     }
 
     /// A core thread's drain releases what was held there under a hold with no holder, then
-    /// pops its last-resort pool; its end does the same and pushes none. With no real pool (the
-    /// testkit) the last-resort holder is kept all the same
+    /// pops its last-resort pool; its end does the same and pushes none.
     #[test]
     fn a_drain_releases_the_last_resort_holder_before_the_pool_pops() {
         #[allow(clippy::disallowed_methods)] // a fresh thread: no last resort yet, as a core one

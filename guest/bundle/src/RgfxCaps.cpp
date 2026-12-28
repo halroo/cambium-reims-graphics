@@ -5,8 +5,7 @@
 
 #include "RgfxCaps.hpp"
 
-#include "../../kext/src/RgfxDeviceName.hpp"
-#include "../../kext/src/RgfxUserClientABI.hpp"
+#include "RgfxDeviceName.hpp"
 
 #include <algorithm>
 
@@ -72,14 +71,6 @@ bool RgfxCaps::load(const RgfxDeviceInfo &info)
 		m_info.format_count = RGFX_DEVICE_INFO_FORMATS;
 	m_valid = true;
 	return true;
-}
-
-bool RgfxCaps::takeFeatures(int kr, uint32_t count, const uint64_t words[3])
-{
-	const bool ours = kr == 0 && count == 3 && words[2] == kRgfxSelectorMap;
-	m_features = ours ? words[0] : 0;
-	m_kextFeatures = ours ? words[1] : 0;
-	return ours;
 }
 
 bool RgfxCaps::supportsFamily(int64_t family) const

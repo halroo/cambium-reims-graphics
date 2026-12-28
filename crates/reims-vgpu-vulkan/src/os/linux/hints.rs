@@ -29,19 +29,19 @@
 //!   placement reads nothing. Neither is a bound: where no CPU it fits is free, it runs where the
 //!   kernel puts it.
 //! - **What is not given.** A lower nice needs `CAP_SYS_NICE` or `RLIMIT_NICE`, and where the host
-//!   sets one (CachyOS's `ananicy-cpp` gives QEMU nice 9) a lower one would undo its policy; so
+//!   sets one a lower one would undo its policy; so
 //!   the thread keeps its policy and nice, and its slice (`sched_runtime`), which only the threads
-//!   on the guest's wake path set (below). Affinity is never set: the kernel balances the threads
+//!   on the wake path set (below). Affinity is never set: the kernel balances the threads
 //!   of every process over every CPU.
 //!
-//! A thread inherits its creator's floor, so every other thread the library starts on Linux, a
-//! queue's worker or a display window's thread, drops it as it starts ([`drop_inherited_hints`]):
-//! a walk thread may be the one that restarts an idle queue's worker, and so may the runtime's
+//! A thread inherits its creator's floor, so every other thread the library starts on Linux
+//! drops it as it starts ([`drop_inherited_hints`]):
+//! an encoding thread may be the one that restarts a worker, and so may the runtime's
 //! completion threads, which give themselves the same floor. `SCHED_FLAG_RESET_ON_FORK`
 //! would not do it: `sched_setattr` takes the flag only with a policy, and the floor's request
 //! keeps the thread's (`SCHED_FLAG_KEEP_POLICY`). The thread asks for the kernel's own default
 //! floor (`sched_util_min` -1), which leaves a cgroup's `cpu.uclamp.min` as it applies to every
-//! thread; a floor the host set on QEMU's own threads is not kept.
+//! thread.
 //!
 //! Measured, as an unprivileged user, at nice 0 and 9: the kernel takes the floor and reads it
 //! back on CachyOS's 7.2.9 and 7.2.8 kernels (i9-13900H; Core Ultra 9 275HX) and Ubuntu's 7.0.0
@@ -57,16 +57,11 @@
 //!
 //! # The wake slice
 //!
-//! A thread on the guest's wake path, where a late wake is a late frame or a late answer, asks
+//! A thread on the completion wake path, where a late wake is a late frame or callback, asks
 //! the kernel for the shortest CPU slice it grants a fair task ([`WAKE_SLICE_NS`], 100 us) as it
-//! starts ([`ask_wake_slice`]): the device's control, ring 0, queue and refresh threads
-//! (`reims_vgpu_graphics::threads::on_start`, which `reims-vgpu` sets), and the
-//! threads that run a command buffer's handlers, which post onto the guest's queues and raise its
-//! interrupt: rt's submit thread, from the first scheduled handler it runs, and rt's completion
-//! thread and the platform's `reims-vgpu.rt-handed-on`, from the first completed handler each
-//! runs (`rt_platform::command`'s commit and `hand_on`). QEMU's KVM vCPU
-//! threads and its main loop ask the same in QEMU. The UI thread keeps the kernel's slice. The
-//! lane, compile, into-pages and decode
+//! starts ([`ask_wake_slice`]): rt's submit thread, from the first scheduled handler it runs, and
+//! rt's completion thread and the platform's `reims-vgpu.rt-handed-on`, from the first completed
+//! handler each runs (`rt_platform::command`'s commit and `hand_on`). Background compile
 //! workers' threads do long work and keep the kernel's slice: a short one would make them preempt
 //! and be preempted far more often, and no waiter feels their wakes. The ask sets
 //! `SCHED_FLAG_RESET_ON_FORK`, so the kernel starts each thread an asking thread makes at its own
@@ -93,7 +88,7 @@
 //! them (a lower nice would need privilege), and its utilization floor, and adds
 //! `SCHED_FLAG_RESET_ON_FORK`, which an unprivileged thread may set and not clear: the kernel's
 //! `sched_fork` then starts each thread it makes at the kernel's own slice, with the flag cleared,
-//! and a negative nice at 0 (no thread of ours or QEMU's runs at one).
+//! and a negative nice at 0.
 //!
 //! Measured (job `m3-max-101628`, a Ryzen 7 7840HS with 16 threads, CachyOS's 7.3.8 kernel, as an
 //! unprivileged user): a fair task that asked none reads back a slice of 1.6 ms; asks of 10 us to

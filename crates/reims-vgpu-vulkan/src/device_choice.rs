@@ -41,7 +41,7 @@
 //! at info: every device seen, then the one picked and why, with each device passed over for the
 //! window and why ([`choice_line`]).
 
-use std::ffi::{CStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 
 use ash::vk;
@@ -88,10 +88,95 @@ pub(crate) struct Seen {
     /// Its PCI domain, bus, device and function (`VK_EXT_pci_bus_info`); `None` where it does not
     /// list the extension.
     pub(crate) pci: Option<(u32, u32, u32, u32)>,
-    /// The device extensions a display's window's swapchain is made with that it does not list,
-    /// in their order: `VK_KHR_swapchain`. Empty where it lists them all, as a device the window
-    /// presents on does (the module doc's candidates).
-    pub(crate) window_lacks: Vec<&'static CStr>,
+}
+
+/// Reads the physical-device properties [`Seen`] inspects for GPU selection.
+///
+/// # Safety
+///
+/// `device` must be a physical device listed by `instance`, and `instance` must be live.
+pub(crate) unsafe fn probe_physical_device(
+    instance: &ash::Instance,
+    device: vk::PhysicalDevice,
+    properties2: bool,
+    drm: bool,
+    pci: bool,
+) -> Seen {
+    // SAFETY: guaranteed by caller.
+    let (properties, memory, families) = unsafe {
+        (
+            instance.get_physical_device_properties(device),
+            instance.get_physical_device_memory_properties(device),
+            instance.get_physical_device_queue_family_properties(device),
+        )
+    };
+    let uuid = (properties2 && properties.api_version >= vk::API_VERSION_1_1).then(|| {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut asked = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        // SAFETY: guaranteed by caller; Vulkan 1.1+ core structure.
+        unsafe { instance.get_physical_device_properties2(device, &mut asked) };
+        id.device_uuid
+    });
+    let drm = (drm && properties2 && properties.api_version >= vk::API_VERSION_1_1).then(|| {
+        let mut nodes = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut asked = vk::PhysicalDeviceProperties2::default().push_next(&mut nodes);
+        // SAFETY: guaranteed by caller; extension verified by caller.
+        unsafe { instance.get_physical_device_properties2(device, &mut asked) };
+        let node = |has: vk::Bool32, major: i64, minor: i64| {
+            (has == vk::TRUE).then(|| (u32::try_from(major).ok(), u32::try_from(minor).ok()))
+        };
+        let pair = |n: Option<(Option<u32>, Option<u32>)>| match n {
+            Some((Some(a), Some(b))) => Some((a, b)),
+            _ => None,
+        };
+        DrmNodes {
+            primary: pair(node(
+                nodes.has_primary,
+                nodes.primary_major,
+                nodes.primary_minor,
+            )),
+            render: pair(node(
+                nodes.has_render,
+                nodes.render_major,
+                nodes.render_minor,
+            )),
+        }
+    });
+    let pci = (pci && properties2 && properties.api_version >= vk::API_VERSION_1_1).then(|| {
+        let mut bus = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut asked = vk::PhysicalDeviceProperties2::default().push_next(&mut bus);
+        // SAFETY: guaranteed by caller; extension verified by caller.
+        unsafe { instance.get_physical_device_properties2(device, &mut asked) };
+        (
+            bus.pci_domain,
+            bus.pci_bus,
+            bus.pci_device,
+            bus.pci_function,
+        )
+    });
+    let work = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+    Seen {
+        name: properties.device_name_as_c_str().map_or_else(
+            |_| String::new(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        kind: properties.device_type,
+        vendor_id: properties.vendor_id,
+        device_id: properties.device_id,
+        api_version: properties.api_version,
+        driver_version: properties.driver_version,
+        graphics_compute: families.iter().any(|f| f.queue_flags.contains(work)),
+        device_local: memory
+            .memory_heaps_as_slice()
+            .iter()
+            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|heap| heap.size)
+            .max()
+            .unwrap_or(0),
+        uuid,
+        drm,
+        pci,
+    }
 }
 
 /// The device a selection variable's value names ([`named`]).
@@ -192,24 +277,9 @@ impl Seen {
         self.api_version >= vk::API_VERSION_1_2 && self.graphics_compute && self.uuid.is_some()
     }
 
-    /// Whether it is a candidate (the module doc's): rt makes a device of it, and a display's
-    /// window presents on it.
+    /// Whether it is a candidate: rt makes a device of it.
     pub(crate) fn candidate(&self) -> bool {
-        self.usable() && self.window_lacks.is_empty()
-    }
-
-    /// Why a display's window cannot present on it, where it cannot: the window's device
-    /// extensions it does not list.
-    fn window_refusal(&self) -> Option<String> {
-        let lacks: Vec<_> = (self.window_lacks.iter())
-            .map(|name| name.to_string_lossy())
-            .collect();
-        (!lacks.is_empty()).then(|| {
-            format!(
-                "a display's window cannot present on it: it lists no {}",
-                lacks.join(" and no ")
-            )
-        })
+        self.usable()
     }
 
     /// Whether it is a GPU: any kind but a CPU implementation.
@@ -227,15 +297,13 @@ impl Seen {
             _ => "other",
         };
         let not = if self.api_version < vk::API_VERSION_1_2 {
-            ", not usable: below Vulkan 1.2".to_owned()
+            ", not usable: below Vulkan 1.2"
         } else if !self.graphics_compute {
-            ", not usable: no graphics and compute queue".to_owned()
+            ", not usable: no graphics and compute queue"
         } else if self.uuid.is_none() {
-            ", not usable: no device UUID".to_owned()
-        } else if let Some(why) = self.window_refusal() {
-            format!(", not a candidate: {why}")
+            ", not usable: no device UUID"
         } else {
-            String::new()
+            ""
         };
         format!(
             "{} ({kind}, {:04x}:{:04x}, Vulkan {}.{}, driver {:#x}, {:.2} GiB device-local){not}",
@@ -395,26 +463,16 @@ fn log_choice(seen: &[Seen], picked: Option<(usize, Why)>) {
     log::info!(target: TARGET, "{}", choice_line(seen, picked));
 }
 
-/// The log line of the device of `seen` `picked`, with why, and each device the runtime makes
-/// that was passed over as no candidate, with why (the module doc).
+/// The log line of the device of `seen` `picked`, with why.
 fn choice_line(seen: &[Seen], picked: Option<(usize, Why)>) -> String {
-    let mut line = match picked.and_then(|(at, why)| Some((at, seen.get(at)?, why))) {
+    match picked.and_then(|(at, why)| Some((at, seen.get(at)?, why))) {
         Some((at, device, why)) => format!(
             "the library's GPU is Vulkan device {at}, {}: {}",
             device.name,
             why.describe()
         ),
         None => "no candidate was listed".to_owned(),
-    };
-    for (at, device) in seen.iter().enumerate() {
-        if let Some(why) = device.window_refusal().filter(|_| device.usable()) {
-            line.push_str(&format!(
-                "; passed over Vulkan device {at}, {}: {why}",
-                device.name
-            ));
-        }
     }
-    line
 }
 
 #[cfg(test)]
@@ -443,7 +501,6 @@ pub(crate) mod tests {
             uuid: Some(std::array::from_fn(|i| if i == 0 { id } else { 0 })),
             drm: None,
             pci: None,
-            window_lacks: Vec::new(),
         }
     }
 
@@ -669,116 +726,5 @@ pub(crate) mod tests {
         let list = [old, no_queue, no_id, integrated(2, 4)];
         assert_eq!(choose(&list, &[]), Some((3, Why::Only)));
         assert_eq!(choose(&list[..3], &[]), None);
-    }
-
-    /// `seen` named `name`, of PCI vendor and device IDs `ids`, lacking the window's device
-    /// extensions `lacks`.
-    fn lacking(seen: Seen, name: &str, ids: (u32, u32), lacks: &[&'static CStr]) -> Seen {
-        Seen {
-            name: name.to_owned(),
-            vendor_id: ids.0,
-            device_id: ids.1,
-            window_lacks: lacks.to_vec(),
-            ..seen
-        }
-    }
-
-    /// The M3 Max's devices with Mesa's KosmicKrisp beside MoltenVK, in the loader's order
-    /// (m3-max-57095): KosmicKrisp, which lists no `VK_EXT_metal_objects`, then MoltenVK, both
-    /// integrated.
-    fn kosmickrisp_then_moltenvk() -> [Seen; 2] {
-        let metal_objects = ash::ext::metal_objects::NAME;
-        [
-            lacking(
-                integrated(51, 1),
-                "kosmickrisp",
-                (0x106b, 0x64),
-                &[metal_objects],
-            ),
-            lacking(integrated(64, 2), "moltenvk", (0x106b, 0x1b00_0209), &[]),
-        ]
-    }
-
-    /// A device a display's window cannot present on is no candidate, whatever its kind and
-    /// wherever the loader lists it: never picked, on every OS by the same rule, and alone it
-    /// leaves no pick
-    #[test]
-    fn a_device_the_window_cannot_present_on_is_no_candidate() {
-        let list = kosmickrisp_then_moltenvk();
-        assert!(list[0].usable() && !list[0].candidate() && list[1].candidate());
-        assert_eq!(choose(&list, &[]), Some((1, Why::Only)));
-        assert_eq!(choose(&list[..1], &[]), None);
-        // Of three GPUs, the first candidate by kind of the two the window presents on.
-        let three = [list[0].clone(), list[1].clone(), integrated(8, 3)];
-        assert_eq!(choose(&three, &[]), Some((1, Why::KindOrder)));
-        // A GPU without `VK_KHR_swapchain`, which every OS's window takes, beside llvmpipe.
-        let swapchain = ash::khr::swapchain::NAME;
-        let headless = lacking(discrete(24, 4), "headless", (0x10de, 0x2204), &[swapchain]);
-        let list = [headless, cpu(5)];
-        assert_eq!(choose(&list, &[]), Some((1, Why::Only)));
-    }
-
-    /// A selection variable that names a device the window cannot present on is passed over,
-    /// as one that names a device below Vulkan 1.2 is: the next variable's device, else the
-    /// loader's first candidate
-    #[test]
-    fn a_variable_naming_a_device_the_window_cannot_present_on_is_passed_over() {
-        let list = kosmickrisp_then_moltenvk();
-        let kosmickrisp = ("MESA_VK_DEVICE_SELECT", Some(Named::Ids(0x106b, 0x64)));
-        assert_eq!(
-            choose(&list, &[kosmickrisp]),
-            Some((1, Why::UserNamedNone("MESA_VK_DEVICE_SELECT")))
-        );
-        let moltenvk = Named::Ids(0x106b, 0x1b00_0209);
-        let user = [kosmickrisp, ("VK_LOADER_DEVICE_SELECT", Some(moltenvk))];
-        assert_eq!(
-            choose(&list, &user),
-            Some((1, Why::UserChose("VK_LOADER_DEVICE_SELECT", moltenvk)))
-        );
-        assert_eq!(choose(&list[..1], &[kosmickrisp]), None);
-    }
-
-    /// The choice's line names the pick and why, then each device the runtime makes that was
-    /// passed over for the window, with the extensions it lacks; a device the runtime cannot
-    /// make is not named there, and a device's own line says why it is no candidate
-    #[test]
-    fn the_choices_line_names_each_device_passed_over_for_the_window() {
-        let list = kosmickrisp_then_moltenvk();
-        let lacks = "a display's window cannot present on it: it lists no VK_EXT_metal_objects";
-        assert_eq!(
-            choice_line(&list, Some((1, Why::Only))),
-            format!(
-                "the library's GPU is Vulkan device 1, moltenvk: the only candidate; passed over \
-                 Vulkan device 0, kosmickrisp: {lacks}"
-            )
-        );
-        assert_eq!(
-            choice_line(&list[..1], None),
-            format!("no candidate was listed; passed over Vulkan device 0, kosmickrisp: {lacks}")
-        );
-        assert!(
-            list[0]
-                .describe()
-                .ends_with(&format!(", not a candidate: {lacks}"))
-        );
-        assert!(!list[1].describe().contains("not"));
-        let old = Seen {
-            api_version: vk::API_VERSION_1_1,
-            ..list[0].clone()
-        };
-        assert_eq!(
-            choice_line(&[old.clone(), list[1].clone()], Some((1, Why::Only))),
-            "the library's GPU is Vulkan device 1, moltenvk: the only candidate"
-        );
-        assert!(old.describe().ends_with(", not usable: below Vulkan 1.2"));
-        let both = [ash::khr::swapchain::NAME, ash::ext::metal_objects::NAME];
-        let bare = lacking(integrated(2, 3), "bare", (0, 0), &both);
-        assert_eq!(
-            bare.window_refusal().as_deref(),
-            Some(
-                "a display's window cannot present on it: it lists no VK_KHR_swapchain and no \
-                 VK_EXT_metal_objects"
-            )
-        );
     }
 }

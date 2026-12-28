@@ -4,8 +4,14 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// `.cache` under `HOME`; `None` where `HOME` is not set.
+/// `REIMS_CACHE_DIR`, `XDG_CACHE_HOME`, or `.cache` under `HOME`; `None` where none is set.
 pub(super) fn cache_directory() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("REIMS_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     in_home(std::env::var_os("HOME"))
 }
 

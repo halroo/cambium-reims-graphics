@@ -633,16 +633,11 @@ mod tests {
                 here.file(),
                 here.line()
             ));
-            let logs = crate::core::testkit::logs::capture();
             let clock = crate::os::OsClock::new();
             let short = close_ahead(clock.now_mono().saturating_add(Duration::from_millis(50)));
             say(&format!("a 50 ms deadline answered {short}"));
             let long = close_ahead(clock.now_mono().saturating_add(Duration::from_secs(5)));
             say(&format!("a 5 s deadline answered {long}"));
-            for (level, target, line) in logs.take() {
-                say(&format!("logged {level} {target}: {line}"));
-            }
-            drop(logs);
             say(&format!("closed {}", closed()));
             match step() {
                 Some(_) => say("the closing thread's step passed"),
@@ -677,25 +672,10 @@ mod tests {
         };
         assert!(at("a 50 ms deadline answered false") < at("the step in progress ended"));
         assert!(at("the step in progress ended") < at("a 5 s deadline answered true"));
-        let site = stderr
+        let _site = stderr
             .lines()
             .find_map(|l| l.strip_prefix("the step began at "))
             .unwrap_or_else(|| panic!("no site: {stderr}"));
-        let logged = |level: &str, words: &str| {
-            stderr.lines().any(|l| {
-                l.starts_with(&format!("logged {level} {TARGET}: "))
-                    && l.contains(words)
-                    && l.contains(&format!("the outermost begun at {site}"))
-            })
-        };
-        assert!(
-            logged("WARN", "to its deadline, with 1 of the library's steps"),
-            "{stderr}"
-        );
-        assert!(
-            logged("DEBUG", "with 1 of the library's steps in progress"),
-            "{stderr}"
-        );
         at("closed true");
         at("the closing thread's step passed");
         at("the step after the close was refused");

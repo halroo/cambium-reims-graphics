@@ -1,7 +1,8 @@
 //! The rt platform's indirect command buffers ([`RtIcb`]): rt's, of draw commands of one kind or
 //! several (plain, indexed, patch and indexed patch draws) that draw with the executing encoder's
-//! pipeline state and bind their own buffers, which a kernel or a vertex function encodes on the
-//! GPU through the buffer's `gpuResourceID`.
+//! pipeline state. A kernel or vertex function encodes them through the buffer's `gpuResourceID`.
+//! Plain and indexed triangles can inherit the encoder's buffers. Inherited triangle draws and
+//! compute dispatches need no generated-command extension.
 //!
 //! - **Its make** (`newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`, [`make`]) is
 //!   rt's, of the descriptor's command types, `inheritPipelineState`, `inheritBuffers` and vertex,
@@ -12,13 +13,14 @@
 //!   records in Private memory, which no CPU encode reaches. Each of rt's refusals answers nil,
 //!   counted under its kind (`rt-refused-gap` for `Gap::IndirectCommandBuffers`, its kind named in
 //!   the boot diagnostics, `IndirectCommandBuffers-<kind>`, and in the first line of each kind):
-//!   `Extension` on a device without `VK_EXT_device_generated_commands` (an Intel Iris Xe, the UHD
-//!   630 on Windows, a Mac host's Vulkan), `CommandTypes` for no type or a type past the four
-//!   draws' (mesh draws, dispatches), its lines naming the descriptor's types in hex
+//!   `Extension` for commands binding their own buffers on a device without
+//!   `VK_EXT_device_generated_commands`, `CommandTypes` for no type, mixed draws and
+//!   dispatches, mesh draws or unknown bits, its lines naming the descriptor's types in hex
 //!   (`command types 0x80`; `super::diag::TypedCause`), `TessellationStages` for patch draws
 //!   alone on a device whose executions do not run the tessellation stages (a buffer of other
 //!   draws too is refused at an execution of patches there), `CommandPipelines` for commands that
-//!   set their own pipeline state, `InheritedBuffers`, `BindCount` past 31 vertex or fragment
+//!   set their own pipeline state, `InheritedBuffers` for patch draws that inherit buffers,
+//!   `BindCount` past 31 vertex or fragment
 //!   buffers, and `Capacity` for no commands or more than the device runs in one execution. A
 //!   descriptor of a resource index (`setResourceIndex:`) is unbuilt ([`Unbuilt::Icb`]): nil,
 //!   counted.
@@ -31,8 +33,8 @@
 //!   the CPU gives and of one a buffer holds (`super::render`); a blit's reset and optimize are
 //!   rt's, and so is a synchronize of the buffer, which records nothing (`super::blit`); a
 //!   `useResource:` of it is rt's, the command buffer keeping its records until it retires
-//!   (`super::compute`'s `declared`). Every buffer of rt's holds draws alone, so a compute
-//!   encoder's execution of one is Metal's refusal, counted (`rt-refused-metal`).
+//!   (`super::compute`'s `declared`). A compute encoder executes inherited dispatches
+//!   with a CPU or GPU range. Each encoder refuses the other kind of commands.
 //! - **The commands' slots.** An execution of a pipeline state carries each buffer slot its
 //!   vertex and fragment functions read below the buffer's bind counts as a slot word of rt's
 //!   push range, which the two functions share, 256 bytes on every device: a command of more
@@ -188,7 +190,7 @@ pub(super) fn make(device: &RtDevice, desc: &IcbDesc, max_count: u64) -> Option<
 impl IndirectCommandBuffer<RtPlatform> for RtObj<RtIcb> {
     /// rt's: the records' header's device address.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || self.rt.gpu_resource_id())
+        self.rt.gpu_resource_id()
     }
 
     /// Unbuilt: nil ([`Unbuilt::Icb`]).

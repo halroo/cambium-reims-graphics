@@ -212,6 +212,15 @@ fn on_vulkan_a_state_rt_refuses_holds_no_id() {
     let library = Library::from_metallib(NUMBERED).unwrap();
     let mut descriptor = kernel(&library, "numbered_sample");
     descriptor.support_indirect_command_buffers = true;
+    // The ordinary and indirect modules of one state share a single sampler ID.
+    let state = ids.new_compute_pipeline_state(&descriptor).unwrap();
+    assert_eq!(state.sampler_ids().to_vec(), vec![1]);
+    assert_eq!(ids.held(), 1);
+    drop(state);
+    assert_eq!(ids.held(), 0);
+
+    // A fixed threadgroup requirement is incompatible with the indirect module.
+    descriptor.required_threads_per_threadgroup = Some([64, 1, 1]);
     let refused = ids.new_compute_pipeline_state(&descriptor);
     assert!(
         matches!(

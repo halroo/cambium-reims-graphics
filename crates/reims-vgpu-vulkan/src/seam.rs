@@ -19,11 +19,11 @@ pub mod sampler_ids;
 pub use blit::BlitError;
 pub use sampler_ids::{FIRST_SAMPLER_ID, Numbered, PipelineError, SAMPLER_ID_COUNT, SamplerIds};
 
-#[cfg(any(test, feature = "testkit"))]
-pub use testkit::test_device;
+#[cfg(test)]
+pub use test_helper::test_device;
 
-#[cfg(any(test, feature = "testkit"))]
-mod testkit {
+#[cfg(test)]
+mod test_helper {
     use metal2vulkan_runtime::{Device, DeviceOptions, PhysicalDevice};
 
     /// The variables that name the host's pick of GPU, in the order they are read, as the

@@ -84,44 +84,23 @@ impl Drop for BlockEnv {
     }
 }
 
-/// A block as it is submitted: the chain it will own, whether its thread is marked ours, and, in
-/// tests, the submitter's death slot, which follows the work (a death under test capture unwinds on
-/// and ends the worker, holding the queue, where the process would end).
+/// A block as it is submitted: the chain it will own, and whether its thread is marked ours.
 #[derive(Clone)]
 pub(crate) struct Submitted {
     owned: Vec<Owned>,
     ours: bool,
-    #[cfg(any(test, feature = "testkit"))]
-    slot: Option<std::sync::Arc<crate::core::testkit::capture::DeathSlot>>,
 }
 
 impl Submitted {
     /// A block that will own `owned`, submitted from this thread.
     pub(crate) fn new(owned: Vec<Owned>, ours: bool) -> Submitted {
-        Submitted {
-            owned,
-            ours,
-            #[cfg(any(test, feature = "testkit"))]
-            slot: crate::core::testkit::capture::current_slot(),
-        }
+        Submitted { owned, ours }
     }
 
     /// Runs `f` in the block's environment.
     pub(crate) fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Submitted {
-            owned,
-            ours,
-            #[cfg(any(test, feature = "testkit"))]
-            slot,
-        } = self;
-        let run = move || {
-            let _env = BlockEnv::block(owned, ours);
-            f()
-        };
-        #[cfg(any(test, feature = "testkit"))]
-        return crate::core::testkit::capture::with_slot(slot, run);
-        #[cfg(not(any(test, feature = "testkit")))]
-        run()
+        let _env = BlockEnv::block(self.owned, self.ours);
+        f()
     }
 }
 

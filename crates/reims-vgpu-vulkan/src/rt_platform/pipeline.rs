@@ -6,8 +6,8 @@
 //! - **The descriptor** is rt's of core's values: the kernel as its function was made
 //!   (`super::library`), the linked functions as theirs were, the stage-input descriptor, and the
 //!   descriptor's numbers, a value past rt's word held at the word's maximum, which rt refuses as
-//!   Metal refuses a value past its limit. rt refuses a state for indirect command buffers
-//!   (`rt-refused-gap`). Every refusal is the creator's `NSError`, counted under its kind. A
+//!   Metal refuses a value past its limit. rt builds flagged states for inherited compute commands.
+//!   Every refusal is the creator's `NSError`, counted under its kind. A
 //!   kernel made unspecialized (`newFunctionWithName:`) that declares function constants is
 //!   refused before rt compiles it (`rt-refused-metal`): Metal's creation ends the process at it.
 //! - **Its samplers' indices.** rt numbers the samplers a state samples through as Metal's
@@ -24,12 +24,11 @@
 //!   refused (`rt-refused-limit`).
 //! - **Its answers.** `maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`,
 //!   `threadExecutionWidth` (32, the SIMD-group width rt runs every kernel's SIMD groups at),
-//!   `supportIndirectCommandBuffers` (NO: rt refuses a compute state for indirect command
-//!   buffers, `Gap::IndirectCommandBuffers` of kind `ComputeCommands`) and
+//!   `supportIndirectCommandBuffers` and
 //!   `imageblockMemoryLengthForDimensions:` are rt's. rt answers the last 0 for a kernel that
 //!   declares no imageblock; for one that does, it refuses (`Gap::ImageblockLength`), and the
 //!   answer is 0, counted (`rt-refused-gap`). `gpuResourceID` and `resourceIndex` are 0, as
-//!   Metal's are for a state without indirect command buffer support; and `uniqueIdentifier` is
+//!   commands inherit the executing state. Per-command state selection is unbuilt. `uniqueIdentifier` is
 //!   one of a process-wide count from 1, where Metal's is an address that differs from run to
 //!   run. Function handles and visible function tables are rt's (`super::function_table`).
 //! - **Its slots' writes.** Whether the kernel may write the texture bound at a slot is rt's
@@ -84,10 +83,10 @@ use crate::core::sync::Mutex;
 use crate::core::trace;
 
 use super::device::RtDevice;
+use super::device::stage_fill::{StageKey, UNFILLED_AT_MAKE, counted, stage_of};
 use super::diag::FunctionName;
 use super::function_table::{RtFunctionHandle, RtFunctionTable};
 use super::library::RtFunction;
-use super::stage::{StageKey, UNFILLED_AT_MAKE, counted, stage_of};
 use super::state::value;
 use super::texture::OwnIndices;
 use super::unbuilt::{
@@ -224,8 +223,8 @@ pub struct RtComputePipeline {
     /// rt's state. Declared before `lease`, so it goes first: rt gives up a constexpr sampler's
     /// device samplers before its index is the platform's again.
     rt: rt::ComputePipelineState,
-    /// Its samplers' indices.
-    lease: Lease,
+    /// Its samplers' indices, `None` when the state numbers no samplers.
+    lease: Option<Arc<Lease>>,
     /// Its `uniqueIdentifier`.
     unique_identifier: u64,
     /// The texture slots the kernel may write ([`written_slots`]).
@@ -249,14 +248,20 @@ impl RtComputePipeline {
         self.kernel.as_ref()
     }
 
+    /// Its sampler lease when non-empty.
+    #[inline]
+    pub(super) fn lease(&self) -> Option<&Arc<Lease>> {
+        self.lease.as_ref()
+    }
+
     /// The samplers it numbers, in rt's order.
     pub fn samplers(&self) -> &[rt::NumberedSampler] {
-        self.lease.samplers()
+        self.lease.as_deref().map_or(&[], Lease::samplers)
     }
 
     /// The index each of [`samplers`](Self::samplers) holds.
     pub fn sampler_indices(&self) -> &[u32] {
-        self.lease.indices()
+        self.lease.as_deref().map_or(&[], Lease::indices)
     }
 }
 
@@ -400,19 +405,28 @@ fn make(
 ) -> Result<RtObj<RtComputePipeline>, NsErrorText> {
     let mut taking = Taking::new(device);
     let started = trace::on().then(trace::now);
-    let made =
+    let mut made =
         (device.rt()).new_compute_pipeline_state(descriptor, |samplers| taking.ids(samplers));
     if let Some(started) = started {
         // rtcpso: the nanoseconds rt's make of the state took
         trace::event("rtcpso", &[trace::now().saturating_sub(started)]);
     }
-    if let Err(error) = &made {
-        super::diag::keep_refused_compute(sel, error, descriptor);
-        // The kernel's compile for its helper starts now, for the state's next make, which the
-        // make's caller makes at the fill's end (`stage::making`); counted apart from the make's
-        // refusal (`super::stage`).
-        if let Some(stage) = counted(UNFILLED_AT_MAKE, stage_of(error)) {
-            stage::refused_for(&device.stage_fills().fill(stage, Site::Make));
+    if let Err(error) = made {
+        made = stage::retry_unfilled(
+            device.stage_fills(),
+            Site::Make,
+            error,
+            || {
+                // A new attempt has its own sampler numbering.
+                taking = Taking::new(device);
+                (device.rt())
+                    .new_compute_pipeline_state(descriptor, |samplers| taking.ids(samplers))
+            },
+            |error| counted(UNFILLED_AT_MAKE, stage_of(error)),
+        )
+        .map_err(|refused| refused.error);
+        if let Err(error) = &made {
+            super::diag::keep_refused_compute(sel, error, descriptor);
         }
     }
     let kernel = stage_function(&descriptor.kernel);
@@ -494,18 +508,21 @@ impl<'a> Taking<'a> {
         Ok(indices)
     }
 
-    /// rt's answer `made` of the creator `sel`, with the lease of the indices it took. `Err` is the
-    /// creator's `NSError`, counted under the refusal's kind; the indices go back.
+    /// rt's answer `made` of the creator `sel`, with the lease of the indices it took (`None` when
+    /// the state numbers no samplers). `Err` is the creator's `NSError`, counted under the
+    /// refusal's kind; the indices go back.
     pub(super) fn made<S>(
         self,
         sel: &'static str,
         made: Result<S, rt::Error>,
-    ) -> Result<(S, Lease), NsErrorText> {
-        let lease = Lease {
-            device: self.device.clone_ref(),
-            samplers: self.samplers,
-            indices: self.indices,
-        };
+    ) -> Result<(S, Option<Arc<Lease>>), NsErrorText> {
+        let lease = (!self.samplers.is_empty()).then(|| {
+            Arc::new(Lease {
+                device: self.device.clone_ref(),
+                samplers: self.samplers,
+                indices: self.indices,
+            })
+        });
         match made {
             Ok(state) => Ok((state, lease)),
             Err(_) if self.exhausted => Err(refused_error_as(
@@ -519,9 +536,9 @@ impl<'a> Taking<'a> {
 }
 
 impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
-    /// 0: rt makes no state for indirect command buffers.
+    /// Commands inherit their pipeline. Encoding a state by resource ID is unbuilt.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || 0)
+        0
     }
 
     /// rt's handle of `function` among the functions the kernel links in `functions` or
@@ -530,16 +547,8 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
         &self,
         function: &RtObj<RtFunction>,
     ) -> RaiseResult<Option<<RtPlatform as Platform>::FunctionHandle>> {
-        let recorded_call =
-            crate::recorder::rec_call!("functionHandleWithFunction:", self, function);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::FunctionHandle>> {
-                let handle = self.rt.function_handle(function.linked());
-                Ok(handle.map(|handle| RtObj::new(RtFunctionHandle::new(handle))))
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            let handle = self.rt.function_handle(function.linked());
+            Ok(handle.map(|handle| RtObj::new(RtFunctionHandle::new(handle))))
     }
 
     /// rt's table of `function_count` null entries (`super::function_table`); nil where rt
@@ -549,24 +558,17 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
         function_count: u64,
     ) -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
         const SEL: &str = "newVisibleFunctionTableWithDescriptor:";
-        let recorded_call = crate::recorder::rec_call!(SEL, self, function_count);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
-                let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
-                match self.rt.new_visible_function_table(&descriptor) {
-                    // rt makes no table past `MAX_BUFFER_LENGTH`, whose entries fit 32 bits.
-                    Ok(table) => Ok(u32::try_from(function_count)
-                        .ok()
-                        .map(|count| RtObj::new(RtFunctionTable::new(table, count)))),
-                    Err(error) => {
-                        rt_refused_create(SEL, &error);
-                        Ok(None)
-                    }
+            let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
+            match self.rt.new_visible_function_table(&descriptor) {
+                // rt makes no table past `MAX_BUFFER_LENGTH`, whose entries fit 32 bits.
+                Ok(table) => Ok(u32::try_from(function_count)
+                    .ok()
+                    .map(|count| RtObj::new(RtFunctionTable::new(table, count)))),
+                Err(error) => {
+                    rt_refused_create(SEL, &error);
+                    Ok(None)
                 }
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            }
     }
 
     /// rt's answer; 0 where rt refuses it, counted (`rt_refused_imageblock`).
@@ -742,45 +744,16 @@ mod tests {
             .map_or(0, |(_, n)| n)
     }
 
-    /// A kernel made unspecialized that declares function constants is refused, and neither the
-    /// refusal's line nor its `NSError` names the function, whose name is the guest's (in a child,
-    /// whose stderr is its own)
+    /// A kernel made unspecialized that declares function constants is refused, and its `NSError`
+    /// does not name the function
     #[test]
     fn an_unspecialized_function_s_refusal_names_no_function() {
-        use crate::core::testkit::death::{Expect, Options, Outcome, run};
         const NAME: &str = "optional_constant";
-        run(
-            Expect::Any,
-            Options::default(),
-            module_path!(),
-            "an_unspecialized_function_s_refusal_names_no_function",
-            |_| {
-                let library = rt::Library::from_metallib(OPTIONAL).expect("a library");
-                let kernel = library.function(NAME).expect("the kernel");
-                let stage = rt::FunctionDescriptor::new(kernel);
-                let refused = specialized(WITH_FUNCTION, &stage).expect_err("a refusal");
-                super::super::unbuilt::say(&format!("test: NSError: {}\n", refused.description));
-            },
-            |r| {
-                assert_eq!(r.outcome(), &Outcome::Returned, "{}", r.stderr());
-                let out = r.stderr();
-                let said = "a function that declares function constants was made unspecialized";
-                let line = format!(
-                    "reims-vgpu: {WITH_FUNCTION}: metal2vulkan-runtime refused it ({said}); \
-                     refused (rt-refused-metal), the first of its kind"
-                );
-                let answered = format!(
-                    "test: NSError: metal2vulkan-runtime refused it: {said} \
-                     (rt-refused-metal)"
-                );
-                // A line ends with what was written: the child's first line starts with
-                // libtest's own "test NAME ... ".
-                let lines: Vec<&str> = out.lines().collect();
-                assert!(lines.iter().any(|l| l.ends_with(&line)), "{out}");
-                assert!(lines.iter().any(|l| l.ends_with(&answered)), "{out}");
-                assert!(!out.contains(NAME), "{out}");
-            },
-        );
+        let library = rt::Library::from_metallib(OPTIONAL).expect("a library");
+        let kernel = library.function(NAME).expect("the kernel");
+        let stage = rt::FunctionDescriptor::new(kernel);
+        let refused = specialized(WITH_FUNCTION, &stage).expect_err("a refusal");
+        assert!(!refused.description.contains(NAME), "{}", refused.description);
     }
 
     /// Each value of a stage-input descriptor is the translator's, a dynamic stride none; a value

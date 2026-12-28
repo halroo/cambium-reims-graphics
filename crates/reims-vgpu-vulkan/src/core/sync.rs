@@ -1,4 +1,4 @@
-//! Locks: re-exports of `parking_lot::{Mutex, MutexGuard, Condvar, ReentrantMutex}` and the
+//! Locks: re-exports of `parking_lot::{Mutex, MutexGuard, Condvar}` and the
 //! writer-preferring [`WriterPrefRwLock`] (`parking_lot::RwLock`).
 //!
 //! Every timed wait on a `Condvar` goes through the platform's `Clock` (`Clock::wait_until`) so
@@ -8,9 +8,7 @@ pub mod rwlock;
 
 pub use rwlock::{ReadGuard, WriteGuard, WriterPrefRwLock};
 
-pub use parking_lot::{
-    Condvar, Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard, WaitTimeoutResult,
-};
+pub use parking_lot::{Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 
 #[cfg(test)]
 pub(crate) mod test_clock {

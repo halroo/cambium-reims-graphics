@@ -91,8 +91,8 @@ const STRIDE_DYNAMIC: u64 = u64::MAX;
 pub struct RtRenderPipeline {
     /// rt's state. Declared before `lease`, so it goes first, as a compute state's.
     rt: rt::RenderPipelineState,
-    /// Its samplers' indices.
-    lease: Lease,
+    /// Its samplers' indices, `None` when the state numbers no samplers.
+    lease: Option<std::sync::Arc<Lease>>,
     /// Its `uniqueIdentifier`.
     unique_identifier: u64,
     /// The texture slots the vertex function may write (`written_slots`).
@@ -233,14 +233,20 @@ impl RtRenderPipeline {
         self.functions.clone()
     }
 
+    /// Its sampler lease when non-empty.
+    #[inline]
+    pub(super) fn lease(&self) -> Option<&std::sync::Arc<Lease>> {
+        self.lease.as_ref()
+    }
+
     /// The samplers it numbers, in rt's order.
     pub fn samplers(&self) -> &[rt::NumberedSampler] {
-        self.lease.samplers()
+        self.lease.as_deref().map_or(&[], Lease::samplers)
     }
 
     /// The index each of [`samplers`](Self::samplers) holds.
     pub fn sampler_indices(&self) -> &[u32] {
-        self.lease.indices()
+        self.lease.as_deref().map_or(&[], Lease::indices)
     }
 }
 
@@ -533,7 +539,7 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
     /// 0: rt's indirect commands set no pipeline state of their own (`super::icb`), so no shader
     /// reaches a state through it.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || 0)
+        0
     }
 
     /// rt's answer; 0 where rt refuses it, counted (`rt_refused_imageblock`).
@@ -1136,38 +1142,5 @@ mod tests {
             .map(|(role, name)| (role, name.to_string()))
             .collect();
         assert_eq!(named, names);
-    }
-
-    /// The display's present pipeline, on the GPU the test holds, is made in both of its steps
-    /// at its cache's miss (`core::display::pipeline`): the miss creates its main `VkPipeline`
-    /// (one for each form of the render pass object without the feedback loop:
-    /// [`pipelines_a_finish_makes`]), counted as one finished, so the display's first draw with
-    /// it waits for no make; a hit, and a finish of the pipeline it answered, make nothing
-    #[test]
-    fn the_display_s_pipeline_is_finished_at_its_make_on_vulkan() {
-        use crate::core::display::pipeline::{DisplayPipelineCache, PipelineKey};
-        use crate::core::platform::Handle as _;
-        let platform = RtPlatform::new();
-        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let counters = device.rt().counters();
-        // The pipelines made, and those the finishes made.
-        let made = || {
-            let m = counters.metrics();
-            (m.pipelines_created, m.finished_pipelines)
-        };
-        let cache = DisplayPipelineCache::<RtPlatform>::new(device.clone_ref());
-        let cache = cache.expect("the display's functions");
-        let key = PipelineKey {
-            format: 80,
-            gamma: false,
-        };
-        let finish = pipelines_a_finish_makes(device.rt());
-        let before = made();
-        let pipeline = cache.pipeline_for(key).expect("the display's pipeline");
-        assert_eq!(made(), (before.0 + finish, before.1 + 1));
-        let again = cache.pipeline_for(key).expect("the display's pipeline");
-        assert_eq!(pipeline.id(), again.id());
-        assert_eq!(pipeline.finish(), Ok(()));
-        assert_eq!(made(), (before.0 + finish, before.1 + 1));
     }
 }

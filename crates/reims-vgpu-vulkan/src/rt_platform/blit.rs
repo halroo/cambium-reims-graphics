@@ -50,212 +50,472 @@ use std::ops::Range;
 use metal2vulkan::metal::format;
 use metal2vulkan_runtime as rt;
 
-use crate::core::platform::Encoded;
-use crate::core::platform::Platform;
-use crate::core::platform::blit::{BlitCmd, BlitEncoder, ResourceRef};
+use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::types::{MtlOrigin, MtlSize, NsRange};
-use crate::core::raise::{OnFault, RaiseResult};
-use crate::core::sync::Mutex;
 
-use super::command::{Kept, OpenMark};
+use super::command::Kept;
 use super::copied::Used;
 use super::diag::Use;
-use super::fault::{EncoderKind, EncoderNames, Naming, Operands};
 use super::unbuilt::{RtRefusal, Unbuilt, refuse, refused_as, rt_refused_texture};
 use super::{RtBuffer, RtObj, RtPlatform, RtTexture};
 
-/// `id<MTLBlitCommandEncoder>` on metal2vulkan-runtime.
+/// `id<MTLBlitCommandEncoder>` on metal2vulkan-runtime, stored directly by value with zero locks.
 pub struct RtBlitEncoder {
-    /// rt's encoder, until `endEncoding` ends it, and what it names.
-    rt: Mutex<Open>,
-    /// Its command buffer's mark of it open, until it ends.
-    open: OpenMark,
+    /// rt's encoder, until `endEncoding` ends it.
+    open: Open,
     /// What its command buffer keeps: its uses of textures, for the boot diagnostics
     /// (`super::diag`) and its tiled textures' takes (`super::tiled`).
     kept: Kept,
 }
 
-/// A blit encoder's rt encoder, until `endEncoding` ends it, and what it names.
+/// A blit encoder's rt encoder, until `endEncoding` ends it.
 struct Open {
     /// rt's encoder.
     encoder: Option<rt::BlitCommandEncoder>,
-    /// What it names, for a lost device's lines (`super::fault`'s docs, "The command buffers in
-    /// flight"): in a command buffer of the host's own, what its copies read and what its copies,
-    /// fills and mipmap generations write; it joins its command buffer's as it ends or goes.
-    naming: Naming,
+    #[cfg(test)]
+    refused: u32,
 }
 
 impl RtBlitEncoder {
-    /// The encoder over rt's `encoder`, open as `open` marks it, its uses of textures noted in its
-    /// command buffer's `kept`, naming its operands where `operands` (`super::fault`'s
-    /// `Operands`).
-    pub fn new(
-        encoder: rt::BlitCommandEncoder,
-        open: OpenMark,
-        kept: Kept,
-        operands: bool,
-    ) -> RtBlitEncoder {
-        let names = EncoderNames::new(EncoderKind::Blit).naming_operands(operands);
+    /// Direct unboxed encoder with zero per-op locks or `EncoderNames` allocation.
+    #[inline]
+    pub fn new_direct(encoder: rt::BlitCommandEncoder, kept: Kept) -> RtBlitEncoder {
         RtBlitEncoder {
-            rt: Mutex::new(Open {
+            open: Open {
                 encoder: Some(encoder),
-                naming: Naming::new(kept.encoded(), names),
-            }),
-            open,
+                #[cfg(test)]
+                refused: 0,
+            },
             kept,
         }
     }
 
-    /// Notes `cmd`'s textures in its command buffer's `kept`: its copies' as uses
-    /// ([`Kept::used`]), and a mipmap generation's and a synchronize's as tiled textures' uses
-    /// alone (`super::tiled`); and the copies these textures and synchronized buffers lie over
-    /// ([`super::copied::Used`]).
-    fn note_uses(&self, cmd: &BlitCmd<'_, RtPlatform>) {
-        let (from, into) = match *cmd {
-            BlitCmd::CopyBufferToTexture {
-                destination_texture,
-                ..
-            } => (None, Some(destination_texture)),
-            BlitCmd::CopyBufferToTextureOptions {
-                destination_texture,
-                ..
-            } => (None, destination_texture),
-            BlitCmd::CopyTextureToBuffer { source_texture, .. } => (Some(source_texture), None),
-            BlitCmd::CopyTextureToBufferOptions { source_texture, .. } => (source_texture, None),
-            BlitCmd::CopyTextureRegion {
-                source_texture,
-                destination_texture,
-                ..
-            }
-            | BlitCmd::CopyTextureRegionOptions {
-                source_texture,
-                destination_texture,
-                ..
-            }
-            | BlitCmd::CopyTextureSlices {
-                source_texture,
-                destination_texture,
-                ..
-            } => (Some(source_texture), Some(destination_texture)),
-            BlitCmd::GenerateMipmaps {
-                texture: Some(texture),
-            } => {
-                self.kept.takes().used(texture);
-                self.kept.copies().texture(texture, true);
-                (None, None)
-            }
-            BlitCmd::SynchronizeResource {
-                resource: Some(ResourceRef::Texture(texture)),
-            }
-            | BlitCmd::SynchronizeTexture { texture, .. } => {
-                self.kept.takes().used(texture);
-                self.kept.copies().texture_synchronized(texture);
-                (None, None)
-            }
-            BlitCmd::SynchronizeResource {
-                resource: Some(ResourceRef::Buffer(buffer)),
-            } => {
-                self.kept.copies().buffer_synchronized(buffer);
-                (None, None)
-            }
-            _ => (None, None),
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn take_refused(&mut self) -> u32 {
+        std::mem::take(&mut self.open.refused)
+    }
+
+    #[inline]
+    fn run_direct(
+        &mut self,
+        sel: &'static str,
+        f: impl FnOnce(&mut rt::BlitCommandEncoder, &Kept) -> Result<(), Stop>,
+    ) {
+        let res = match self.open.encoder.as_mut() {
+            Some(e) => f(e, &self.kept),
+            None => Err(Stop::Metal("a command after endEncoding")),
         };
-        if let Some(texture) = from {
-            self.kept.used(texture, Use::Blitted);
-        }
-        if let Some(texture) = into {
-            self.kept.used(texture, Use::BlittedInto);
+        if let Err(stop) = res {
+            #[cfg(test)]
+            {
+                self.open.refused += 1;
+            }
+            report(sel, stop);
         }
     }
-}
 
-/// Notes in `operands` what `cmd`, a command of an encoder of a command buffer of the host's own,
-/// reads and writes, by name (`super::fault`'s docs, "The command buffers in flight"): a copy's
-/// source and destination, a fill's buffer and a mipmap generation's texture, each named or not,
-/// refused or not.
-fn note_operands(operands: &mut Operands, cmd: &BlitCmd<'_, RtPlatform>) {
-    let (reads, writes) = (&mut operands.reads, &mut operands.writes);
-    match *cmd {
-        BlitCmd::CopyBufferToTexture {
-            source_buffer,
-            destination_texture,
-            ..
-        } => {
-            reads.add_named(source_buffer.named());
-            writes.add_named(destination_texture.named());
+    /// Ends encoding directly via `&mut self`.
+    #[inline]
+    pub fn direct_end_encoding(&mut self) {
+        if let Some(e) = self.open.encoder.take() {
+            e.end_encoding();
         }
-        BlitCmd::CopyBufferToTextureOptions {
-            source_buffer,
-            destination_texture,
-            ..
-        } => {
-            if let Some(buffer) = source_buffer {
-                reads.add_named(buffer.named());
+    }
+
+    /// Direct `barrierAfterQueueStages:beforeStages:`.
+    #[inline]
+    pub fn direct_barrier_after_queue_stages(&mut self) {
+        const SEL: &str = "barrierAfterQueueStages:beforeStages:";
+        self.run_direct(SEL, |e, _| {
+            e.barrier_after_queue_stages();
+            Ok(())
+        });
+    }
+
+    /// Direct `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`.
+    #[inline]
+    pub fn direct_copy_buffer_to_buffer(
+        &mut self,
+        source_buffer: Option<&RtObj<RtBuffer>>,
+        source_offset: u64,
+        destination_buffer: Option<&RtObj<RtBuffer>>,
+        destination_offset: u64,
+        size: u64,
+    ) {
+        const SEL: &str = "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:";
+        self.run_direct(SEL, |e, kept| {
+            let (Some(source), Some(destination)) = (source_buffer, destination_buffer) else {
+                return Err(NIL);
+            };
+            e.copy_from_buffer_to_buffer(
+                source.rt(),
+                source_offset,
+                destination.rt(),
+                destination_offset,
+                size,
+            )?;
+            if size != 0 && super::copied::live_count() != 0 {
+                let used = kept.copies();
+                used.buffer_ranges(
+                    source,
+                    false,
+                    std::iter::once(source_offset..source_offset + size),
+                );
+                used.buffer_ranges(
+                    destination,
+                    true,
+                    std::iter::once(destination_offset..destination_offset + size),
+                );
             }
-            if let Some(texture) = destination_texture {
-                writes.add_named(texture.named());
+            Ok(())
+        });
+    }
+
+    /// Direct buffer-to-texture copy (with or without `MTLBlitOption`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn direct_copy_buffer_to_texture(
+        &mut self,
+        source_buffer: Option<&RtObj<RtBuffer>>,
+        source_offset: u64,
+        source_bytes_per_row: u64,
+        source_bytes_per_image: u64,
+        source_size: MtlSize,
+        destination_texture: Option<&RtObj<RtTexture>>,
+        destination_slice: u64,
+        destination_level: u64,
+        destination_origin: MtlOrigin,
+        has_options: bool,
+        options: u64,
+    ) {
+        let sel = if has_options {
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"
+        } else {
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+        };
+        if let Some(tex) = destination_texture {
+            self.kept.used(tex, Use::BlittedInto);
+        }
+        self.run_direct(sel, |e, kept| {
+            let (Some(source), Some(destination)) = (source_buffer, destination_texture) else {
+                return Err(NIL);
+            };
+            let option = if has_options {
+                blit_option(options)?
+            } else {
+                NONE
+            };
+            let to = place(destination_slice, destination_level, destination_origin)?;
+            let lies = layout(source_offset, source_bytes_per_row, source_bytes_per_image);
+            let sz = size(source_size)?;
+            copy_bytes(
+                e,
+                (sel, kept.copies()),
+                (source, lies),
+                sz,
+                (destination, to),
+                true,
+                option,
+            )
+        });
+    }
+
+    /// Direct texture-to-buffer copy (with or without `MTLBlitOption`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn direct_copy_texture_to_buffer(
+        &mut self,
+        source_texture: Option<&RtObj<RtTexture>>,
+        source_slice: u64,
+        source_level: u64,
+        source_origin: MtlOrigin,
+        source_size: MtlSize,
+        destination_buffer: Option<&RtObj<RtBuffer>>,
+        destination_offset: u64,
+        destination_bytes_per_row: u64,
+        destination_bytes_per_image: u64,
+        has_options: bool,
+        options: u64,
+    ) {
+        let sel = if has_options {
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"
+        } else {
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
+        };
+        if let Some(tex) = source_texture {
+            self.kept.used(tex, Use::Blitted);
+        }
+        self.run_direct(sel, |e, kept| {
+            let (Some(source), Some(destination)) = (source_texture, destination_buffer) else {
+                return Err(NIL);
+            };
+            let option = if has_options {
+                blit_option(options)?
+            } else {
+                NONE
+            };
+            let from = place(source_slice, source_level, source_origin)?;
+            let lies = layout(
+                destination_offset,
+                destination_bytes_per_row,
+                destination_bytes_per_image,
+            );
+            let sz = size(source_size)?;
+            copy_bytes(
+                e,
+                (sel, kept.copies()),
+                (destination, lies),
+                sz,
+                (source, from),
+                false,
+                option,
+            )
+        });
+    }
+
+    /// Direct texture-to-texture region copy (with or without `MTLBlitOption`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn direct_copy_texture_region(
+        &mut self,
+        source_texture: &RtObj<RtTexture>,
+        source_slice: u64,
+        source_level: u64,
+        source_origin: MtlOrigin,
+        source_size: MtlSize,
+        destination_texture: &RtObj<RtTexture>,
+        destination_slice: u64,
+        destination_level: u64,
+        destination_origin: MtlOrigin,
+        has_options: bool,
+        options: u64,
+    ) {
+        let sel = if has_options {
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"
+        } else {
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+        };
+        self.kept.used(source_texture, Use::Blitted);
+        self.kept.used(destination_texture, Use::BlittedInto);
+        self.run_direct(sel, |e, _| {
+            if has_options && options != 0 {
+                return Err(Stop::Unbuilt(Unbuilt::Blit));
+            }
+            let from = place(source_slice, source_level, source_origin)?;
+            let to = place(destination_slice, destination_level, destination_origin)?;
+            copy_texture(
+                e,
+                sel,
+                (source_texture, from),
+                size(source_size)?,
+                (destination_texture, to),
+            )
+        });
+    }
+
+    /// Direct texture-to-texture slice/level run copy.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn direct_copy_texture_slices(
+        &mut self,
+        source_texture: &RtObj<RtTexture>,
+        source_slice: u64,
+        source_level: u64,
+        destination_texture: &RtObj<RtTexture>,
+        destination_slice: u64,
+        destination_level: u64,
+        slice_count: u64,
+        level_count: u64,
+    ) {
+        const SEL: &str = "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:";
+        self.kept.used(source_texture, Use::Blitted);
+        self.kept.used(destination_texture, Use::BlittedInto);
+        self.run_direct(SEL, |e, _| {
+            let from = (narrow(source_slice)?, narrow(source_level)?);
+            let to = (narrow(destination_slice)?, narrow(destination_level)?);
+            let counts = (narrow(slice_count)?, narrow(level_count)?);
+            copy_slices(
+                e,
+                SEL,
+                (source_texture, from),
+                (destination_texture, to),
+                counts,
+            )
+        });
+    }
+
+    /// Direct `copyIndirectCommandBuffer:...` (unbuilt).
+    #[inline]
+    pub fn direct_copy_icb(&mut self) {
+        const SEL: &str = "copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:";
+        self.run_direct(SEL, |_, _| Err(Stop::Unbuilt(Unbuilt::Icb)));
+    }
+
+    /// Direct `fillBuffer:range:value:`.
+    #[inline]
+    pub fn direct_fill_buffer(&mut self, buffer: &RtObj<RtBuffer>, range: NsRange, value: u8) {
+        const SEL: &str = "fillBuffer:range:value:";
+        self.run_direct(SEL, |e, kept| {
+            let b = bytes(range)?;
+            e.fill_buffer(buffer.rt(), b.clone(), value)?;
+            if super::copied::live_count() != 0 {
+                kept.copies()
+                    .buffer_ranges(buffer, true, std::iter::once(b));
+            }
+            Ok(())
+        });
+    }
+
+    /// Direct `fillBuffer:range:pattern4:`.
+    #[inline]
+    pub fn direct_fill_buffer_pattern4(
+        &mut self,
+        buffer: &RtObj<RtBuffer>,
+        range: NsRange,
+        pattern: u32,
+    ) {
+        const SEL: &str = "fillBuffer:range:pattern4:";
+        self.run_direct(SEL, |e, kept| {
+            let [value, rest @ ..] = pattern.to_le_bytes();
+            if rest.iter().any(|&byte| byte != value) {
+                return Err(Stop::Unbuilt(Unbuilt::Blit));
+            }
+            let b = bytes(range)?;
+            e.fill_buffer(buffer.rt(), b.clone(), value)?;
+            if super::copied::live_count() != 0 {
+                kept.copies()
+                    .buffer_ranges(buffer, true, std::iter::once(b));
+            }
+            Ok(())
+        });
+    }
+
+    /// Direct `fillTexture:level:slice:region:bytes:length:` (unbuilt).
+    #[inline]
+    pub fn direct_fill_texture(&mut self, _texture: &RtObj<RtTexture>) {
+        const SEL: &str = "fillTexture:level:slice:region:bytes:length:";
+        self.run_direct(SEL, |_, _| Err(Stop::Unbuilt(Unbuilt::FillTexture)));
+    }
+
+    /// Direct `fillTexture:level:slice:region:color:pixelFormat:` (unbuilt).
+    #[inline]
+    pub fn direct_fill_texture_color(&mut self, _texture: &RtObj<RtTexture>) {
+        const SEL: &str = "fillTexture:level:slice:region:color:pixelFormat:";
+        self.run_direct(SEL, |_, _| Err(Stop::Unbuilt(Unbuilt::Blit)));
+    }
+
+    /// Direct `generateMipmapsForTexture:`.
+    #[inline]
+    pub fn direct_generate_mipmaps(&mut self, texture: Option<&RtObj<RtTexture>>) {
+        const SEL: &str = "generateMipmapsForTexture:";
+        if let Some(tex) = texture {
+            self.kept.takes().used(tex);
+            if super::copied::live_count() != 0 {
+                self.kept.copies().texture(tex, true);
             }
         }
-        BlitCmd::CopyBufferToBuffer {
-            source_buffer,
-            destination_buffer,
-            ..
-        } => {
-            if let Some(buffer) = source_buffer {
-                reads.add_named(buffer.named());
+        self.run_direct(SEL, |e, _| {
+            e.generate_mipmaps(texture.ok_or(NIL)?.rt())?;
+            Ok(())
+        });
+    }
+
+    /// Direct no-op blit methods (`invalidateCompressedTexture*`, `optimizeContentsFor*`).
+    #[inline]
+    pub fn direct_noop(&mut self, sel: &'static str) {
+        self.run_direct(sel, |_, _| Ok(()));
+    }
+
+    /// Direct `optimizeIndirectCommandBuffer:withRange:`.
+    #[inline]
+    pub fn direct_optimize_icb(&mut self, icb: &RtObj<super::RtIcb>, range: NsRange) {
+        const SEL: &str = "optimizeIndirectCommandBuffer:withRange:";
+        self.run_direct(SEL, |e, _| {
+            let r = super::icb::commands(range)?;
+            e.optimize_indirect_command_buffer(icb.rt(), r)?;
+            Ok(())
+        });
+    }
+
+    /// Direct `resetCommandsInBuffer:withRange:`.
+    #[inline]
+    pub fn direct_reset_icb(&mut self, icb: &RtObj<super::RtIcb>, range: NsRange) {
+        const SEL: &str = "resetCommandsInBuffer:withRange:";
+        self.run_direct(SEL, |e, _| {
+            let r = super::icb::commands(range)?;
+            e.reset_commands_in_buffer(icb.rt(), r)?;
+            Ok(())
+        });
+    }
+
+    /// Direct `synchronizeResource:`.
+    #[inline]
+    pub fn direct_synchronize_resource(&mut self, resource: Option<ResourceRef<'_, RtPlatform>>) {
+        const SEL: &str = "synchronizeResource:";
+        match resource {
+            Some(ResourceRef::Texture(texture)) => {
+                self.kept.takes().used(texture);
+                if super::copied::live_count() != 0 {
+                    self.kept.copies().texture_synchronized(texture);
+                }
             }
-            if let Some(buffer) = destination_buffer {
-                writes.add_named(buffer.named());
+            Some(ResourceRef::Buffer(buffer)) => {
+                if super::copied::live_count() != 0 {
+                    self.kept.copies().buffer_synchronized(buffer);
+                }
             }
+            _ => {}
         }
-        BlitCmd::CopyTextureToBuffer {
-            source_texture,
-            destination_buffer,
-            ..
-        } => {
-            reads.add_named(source_texture.named());
-            writes.add_named(destination_buffer.named());
-        }
-        BlitCmd::CopyTextureToBufferOptions {
-            source_texture,
-            destination_buffer,
-            ..
-        } => {
-            if let Some(texture) = source_texture {
-                reads.add_named(texture.named());
+        self.run_direct(SEL, |e, _| {
+            match resource {
+                None => {}
+                Some(ResourceRef::Buffer(b)) => {
+                    e.synchronize_resource(rt::Resource::Buffer(b.rt()))?;
+                }
+                Some(ResourceRef::Texture(t)) => {
+                    e.synchronize_resource(rt::Resource::Texture(t.rt()))?;
+                }
+                Some(ResourceRef::Icb(icb)) => {
+                    e.synchronize_resource(rt::Resource::IndirectCommandBuffer(icb.rt()))?;
+                }
             }
-            if let Some(buffer) = destination_buffer {
-                writes.add_named(buffer.named());
-            }
+            Ok(())
+        });
+    }
+
+    /// Direct `synchronizeTexture:slice:level:`.
+    #[inline]
+    pub fn direct_synchronize_texture(&mut self, texture: &RtObj<RtTexture>) {
+        const SEL: &str = "synchronizeTexture:slice:level:";
+        self.kept.takes().used(texture);
+        if super::copied::live_count() != 0 {
+            self.kept.copies().texture_synchronized(texture);
         }
-        BlitCmd::CopyTextureRegion {
-            source_texture,
-            destination_texture,
-            ..
-        }
-        | BlitCmd::CopyTextureRegionOptions {
-            source_texture,
-            destination_texture,
-            ..
-        }
-        | BlitCmd::CopyTextureSlices {
-            source_texture,
-            destination_texture,
-            ..
-        } => {
-            reads.add_named(source_texture.named());
-            writes.add_named(destination_texture.named());
-        }
-        BlitCmd::FillBuffer { buffer, .. } | BlitCmd::FillBufferPattern4 { buffer, .. } => {
-            writes.add_named(buffer.named());
-        }
-        BlitCmd::FillTexture { texture, .. } | BlitCmd::FillTextureColor { texture, .. } => {
-            writes.add_named(texture.named());
-        }
-        BlitCmd::GenerateMipmaps {
-            texture: Some(texture),
-        } => writes.add_named(texture.named()),
-        _ => {}
+        self.run_direct(SEL, |e, _| {
+            e.synchronize_resource(rt::Resource::Texture(texture.rt()))?;
+            Ok(())
+        });
+    }
+
+    /// Direct `updateFence:`.
+    #[inline]
+    pub fn direct_update_fence(&mut self, fence: &rt::Fence) {
+        const SEL: &str = "updateFence:";
+        self.run_direct(SEL, |e, _| {
+            e.update_fence(fence)?;
+            Ok(())
+        });
+    }
+
+    /// Direct `waitForFence:`.
+    #[inline]
+    pub fn direct_wait_for_fence(&mut self, fence: &rt::Fence) {
+        const SEL: &str = "waitForFence:";
+        self.run_direct(SEL, |e, _| {
+            e.wait_for_fence(fence)?;
+            Ok(())
+        });
     }
 }
 
@@ -467,7 +727,7 @@ fn copy_bytes(
 /// the texture's, counted per copy carried out. The guest's driver answers `getBytes:` of such a
 /// level by such a copy, which reads the level's image, so the count bounds those reads from
 /// above, an app's own copies counted too. The x86 Macs answer
-/// that `getBytes:` apart (docs/graphics-kext/dgpu-oracle.md, Q11): the AMD makes the level from
+/// that `getBytes:` apart: the AMD makes the level from
 /// the buffer's bytes as they lie, and the Intel 630 reads what its copy held, as the copy here
 /// does. The process's first such copy logs a line with the texture's format and size and the
 /// level.
@@ -678,284 +938,6 @@ impl std::fmt::Display for CopyDetail {
     }
 }
 
-/// Encodes `cmd` into `e`, rt's open encoder (the module's docs); `EndEncoding` is the caller's.
-fn encode(
-    e: &mut rt::BlitCommandEncoder,
-    cmd: BlitCmd<'_, RtPlatform>,
-    used: &Used,
-) -> Result<(), Stop> {
-    let sel = cmd.selector();
-    match cmd {
-        BlitCmd::EndEncoding => {}
-        // rt's, which records nothing: rt runs the encoder's commands after the queue's work
-        // encoded before them, all stages after all stages (render.rs's arm says how).
-        BlitCmd::BarrierAfterQueueStages { .. } => e.barrier_after_queue_stages(),
-        BlitCmd::CopyBufferToTexture {
-            source_buffer,
-            source_offset,
-            source_bytes_per_row,
-            source_bytes_per_image,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-        } => {
-            let to = place(destination_slice, destination_level, destination_origin)?;
-            let lies = layout(source_offset, source_bytes_per_row, source_bytes_per_image);
-            let (source, destination) = (source_buffer, destination_texture);
-            let size = size(source_size)?;
-            copy_bytes(
-                e,
-                (sel, used),
-                (source, lies),
-                size,
-                (destination, to),
-                true,
-                NONE,
-            )?;
-        }
-        BlitCmd::CopyBufferToTextureOptions {
-            source_buffer,
-            source_offset,
-            source_bytes_per_row,
-            source_bytes_per_image,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-            options,
-        } => {
-            let (Some(source), Some(destination)) = (source_buffer, destination_texture) else {
-                return Err(NIL);
-            };
-            let option = blit_option(options)?;
-            let to = place(destination_slice, destination_level, destination_origin)?;
-            let lies = layout(source_offset, source_bytes_per_row, source_bytes_per_image);
-            let size = size(source_size)?;
-            copy_bytes(
-                e,
-                (sel, used),
-                (source, lies),
-                size,
-                (destination, to),
-                true,
-                option,
-            )?;
-        }
-        BlitCmd::CopyBufferToBuffer {
-            source_buffer,
-            source_offset,
-            destination_buffer,
-            destination_offset,
-            size,
-        } => {
-            let (Some(source), Some(destination)) = (source_buffer, destination_buffer) else {
-                return Err(NIL);
-            };
-            let (from, to) = (
-                (source.rt(), source_offset),
-                (destination.rt(), destination_offset),
-            );
-            e.copy_from_buffer_to_buffer(from.0, from.1, to.0, to.1, size)?;
-            if size != 0 {
-                used.buffer_ranges(
-                    source,
-                    false,
-                    std::iter::once(source_offset..source_offset + size),
-                );
-                used.buffer_ranges(
-                    destination,
-                    true,
-                    std::iter::once(destination_offset..destination_offset + size),
-                );
-            }
-        }
-        BlitCmd::CopyTextureToBuffer {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_buffer,
-            destination_offset,
-            destination_bytes_per_row,
-            destination_bytes_per_image,
-        } => {
-            let from = place(source_slice, source_level, source_origin)?;
-            let lies = layout(
-                destination_offset,
-                destination_bytes_per_row,
-                destination_bytes_per_image,
-            );
-            let (source, destination) = (source_texture, destination_buffer);
-            let size = size(source_size)?;
-            copy_bytes(
-                e,
-                (sel, used),
-                (destination, lies),
-                size,
-                (source, from),
-                false,
-                NONE,
-            )?;
-        }
-        BlitCmd::CopyTextureToBufferOptions {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_buffer,
-            destination_offset,
-            destination_bytes_per_row,
-            destination_bytes_per_image,
-            options,
-        } => {
-            let (Some(source), Some(destination)) = (source_texture, destination_buffer) else {
-                return Err(NIL);
-            };
-            let option = blit_option(options)?;
-            let from = place(source_slice, source_level, source_origin)?;
-            let lies = layout(
-                destination_offset,
-                destination_bytes_per_row,
-                destination_bytes_per_image,
-            );
-            let size = size(source_size)?;
-            copy_bytes(
-                e,
-                (sel, used),
-                (destination, lies),
-                size,
-                (source, from),
-                false,
-                option,
-            )?;
-        }
-        BlitCmd::CopyTextureRegion {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-        }
-        | BlitCmd::CopyTextureRegionOptions {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-            options: 0,
-        } => {
-            let from = place(source_slice, source_level, source_origin)?;
-            let to = place(destination_slice, destination_level, destination_origin)?;
-            let (source, destination) = (source_texture, destination_texture);
-            copy_texture(
-                e,
-                sel,
-                (source, from),
-                size(source_size)?,
-                (destination, to),
-            )?;
-        }
-        BlitCmd::CopyTextureRegionOptions { .. } => return Err(Stop::Unbuilt(Unbuilt::Blit)),
-        BlitCmd::CopyTextureSlices {
-            source_texture,
-            source_slice,
-            source_level,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            slice_count,
-            level_count,
-        } => {
-            let from = (narrow(source_slice)?, narrow(source_level)?);
-            let to = (narrow(destination_slice)?, narrow(destination_level)?);
-            let counts = (narrow(slice_count)?, narrow(level_count)?);
-            copy_slices(
-                e,
-                sel,
-                (source_texture, from),
-                (destination_texture, to),
-                counts,
-            )?;
-        }
-        BlitCmd::CopyIndirectCommandBuffer { .. } => return Err(Stop::Unbuilt(Unbuilt::Icb)),
-        BlitCmd::OptimizeIndirectCommandBuffer {
-            indirect_command_buffer,
-            range,
-        } => {
-            let range = super::icb::commands(range)?;
-            e.optimize_indirect_command_buffer(indirect_command_buffer.rt(), range)?;
-        }
-        BlitCmd::ResetCommandsInBuffer { buffer, range } => {
-            e.reset_commands_in_buffer(buffer.rt(), super::icb::commands(range)?)?;
-        }
-        BlitCmd::FillBufferPattern4 {
-            buffer,
-            range,
-            pattern,
-        } => {
-            let [value, rest @ ..] = pattern.to_le_bytes();
-            if rest.iter().any(|&byte| byte != value) {
-                return Err(Stop::Unbuilt(Unbuilt::Blit));
-            }
-            let bytes = bytes(range)?;
-            e.fill_buffer(buffer.rt(), bytes.clone(), value)?;
-            used.buffer_ranges(buffer, true, std::iter::once(bytes));
-        }
-        BlitCmd::FillBuffer {
-            buffer,
-            range,
-            value,
-        } => {
-            let bytes = bytes(range)?;
-            e.fill_buffer(buffer.rt(), bytes.clone(), value)?;
-            used.buffer_ranges(buffer, true, std::iter::once(bytes));
-        }
-        BlitCmd::FillTexture { .. } => return Err(Stop::Unbuilt(Unbuilt::FillTexture)),
-        BlitCmd::FillTextureColor { .. } => return Err(Stop::Unbuilt(Unbuilt::Blit)),
-        BlitCmd::GenerateMipmaps { texture } => {
-            e.generate_mipmaps(texture.ok_or(NIL)?.rt())?;
-        }
-        BlitCmd::InvalidateCompressedTexture { .. }
-        | BlitCmd::InvalidateCompressedTextureSlice { .. }
-        | BlitCmd::OptimizeForCpu { .. }
-        | BlitCmd::OptimizeForCpuSlice { .. }
-        | BlitCmd::OptimizeForGpu { .. }
-        | BlitCmd::OptimizeForGpuSlice { .. } => {}
-        BlitCmd::SynchronizeResource { resource } => match resource {
-            // Metal encodes nothing for nil.
-            None => {}
-            Some(ResourceRef::Buffer(buffer)) => {
-                e.synchronize_resource(rt::Resource::Buffer(buffer.rt()))?;
-            }
-            Some(ResourceRef::Texture(texture)) => {
-                e.synchronize_resource(rt::Resource::Texture(texture.rt()))?;
-            }
-            Some(ResourceRef::Icb(icb)) => {
-                e.synchronize_resource(rt::Resource::IndirectCommandBuffer(icb.rt()))?;
-            }
-        },
-        BlitCmd::SynchronizeTexture { texture, .. } => {
-            e.synchronize_resource(rt::Resource::Texture(texture.rt()))?;
-        }
-        BlitCmd::UpdateFence { fence } => e.update_fence(fence)?,
-        BlitCmd::WaitForFence { fence } => e.wait_for_fence(fence)?,
-    }
-    Ok(())
-}
-
 /// Counts the command `sel` that `stopped` stopped under its kind: Metal's refusal, the unbuilt
 /// piece's code, or rt's refusal's kind (a texture's pixel format's own). Called for a refused
 /// command alone: one rt records counts nothing.
@@ -971,86 +953,17 @@ pub(super) fn report(sel: &'static str, stopped: Stop) {
     }
 }
 
-impl BlitEncoder<RtPlatform> for RtObj<RtBlitEncoder> {
-    /// rt's command (the module's docs); `endEncoding` ends rt's encoder. A command after it is
-    /// Metal's refusal, counted. Answers whether rt recorded it: refused where it stopped, at
-    /// Metal's refusal, an unbuilt piece or rt's own, each counted ([`report`]).
-    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, RtPlatform>) -> RaiseResult<Encoded> {
-        let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
-            let _ = on;
-            let sel = cmd.selector();
-            let mut open = self.rt.lock();
-            let ending = matches!(cmd, BlitCmd::EndEncoding);
-            self.note_uses(&cmd);
-            if let Some(operands) = (open.naming.names()).and_then(|n| n.operands.as_mut()) {
-                note_operands(operands, &cmd);
-            }
-            let stopped = match open.encoder.as_mut() {
-                Some(e) => encode(e, cmd, self.kept.copies()).err(),
-                None => Some(Stop::Metal("a command after endEncoding")),
-            };
-            if ending && let Some(e) = open.encoder.take() {
-                e.end_encoding();
-                self.open.end();
-                open.naming.end();
-            }
-            drop(open);
-            let Some(stop) = stopped else {
-                return Ok(Encoded::RECORDED);
-            };
-            report(sel, stop);
-            Ok(Encoded::REFUSED)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// False: the device copies none of the guest's RAM.
-    fn copy_from_guest_ram(
-        &self,
-        on: OnFault,
-        runs: &[Range<u64>],
-        destination: &<RtPlatform as Platform>::Buffer,
-        destination_offset: u64,
-    ) -> RaiseResult<bool> {
-        let _ = (on, runs, destination, destination_offset);
-        Ok(false)
-    }
-
-    /// False: the device copies none of the guest's RAM.
-    fn copy_from_guest_ram_at(
-        &self,
-        on: OnFault,
-        runs: &[(u64, Range<u64>)],
-        destination: &<RtPlatform as Platform>::Buffer,
-    ) -> RaiseResult<bool> {
-        let _ = (on, runs, destination);
-        Ok(false)
-    }
-
-    /// False: the device copies none of the guest's RAM.
-    fn copy_to_guest_ram(
-        &self,
-        on: OnFault,
-        source: &<RtPlatform as Platform>::Buffer,
-        runs: &[(u64, Range<u64>)],
-    ) -> RaiseResult<bool> {
-        let _ = (on, source, runs);
-        Ok(false)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::num::{ToU64 as _, ToUsize as _};
+    use crate::core::platform::Platform as _;
     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
     use crate::core::platform::device::GpuDevice as _;
-    use crate::core::platform::host_range::HostRange;
     use crate::core::platform::resource::Buffer as _;
-    use crate::core::platform::types::{ClearColor, CommandBufferStatus, MtlRegion};
+    use crate::core::platform::types::CommandBufferStatus;
     use crate::core::platform::values::TextureDesc;
+    use crate::core::raise::OnFault;
     use crate::rt_platform::{RtBuffer, RtQueue, RtTexture};
 
     fn counted(code: &str) -> u64 {
@@ -1165,18 +1078,18 @@ mod tests {
             .sum()
     }
 
-    /// Sends `cmd` to `encoder`: its answer, which says refused exactly where rt counted a
-    /// refusal for it.
-    fn sent(encoder: &RtObj<RtBlitEncoder>, cmd: BlitCmd<'_, RtPlatform>) -> Encoded {
+    /// Runs `f` on `encoder` and verifies `take_refused()` matches the change in global refusal
+    /// counters (`rt-refused-*` / `rt-unbuilt-*`).
+    fn sent(encoder: &mut RtBlitEncoder, f: impl FnOnce(&mut RtBlitEncoder)) -> bool {
         let before = refusals();
-        let answer = encoder.encode(OnFault::Return, cmd).expect("never a raise");
+        f(encoder);
         let refused = refusals() - before;
+        let enc_refused = u64::from(encoder.take_refused());
         assert_eq!(
-            answer.recorded(),
-            refused == 0,
-            "{answer:?}, with {refused} refusals counted"
+            enc_refused, refused,
+            "encoder refused {enc_refused}, global refusals {refused}"
         );
-        answer
+        enc_refused == 0
     }
 
     /// A refused copy's detail names its kind, the size copied, each texture's pixel format,
@@ -1259,22 +1172,18 @@ mod tests {
         unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), length) }.to_vec()
     }
 
-    /// Encodes `cmds` into one blit encoder of a command buffer of `queue`, each answering
-    /// refused exactly where rt counted its refusal ([`sent`]), ends it, commits the command
-    /// buffer and waits for it: its status then.
-    fn blit(queue: &RtObj<RtQueue>, cmds: Vec<BlitCmd<'_, RtPlatform>>) -> CommandBufferStatus {
+    /// Runs `encode` on one blit encoder of a command buffer of `queue`, ends it, commits the
+    /// command buffer and waits for it: its status then.
+    fn blit(
+        queue: &RtObj<RtQueue>,
+        encode: impl FnOnce(&mut RtBlitEncoder),
+    ) -> CommandBufferStatus {
         let on = OnFault::Return;
         let made = queue.command_buffer(on).expect("never a raise");
         let made = made.expect("a command buffer");
-        let encoder = made.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        for cmd in cmds {
-            sent(&encoder, cmd).go_on();
-        }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = made.new_blit_encoder_direct().expect("a blit encoder");
+        encode(&mut encoder);
+        encoder.direct_end_encoding();
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         made.status()
@@ -1282,78 +1191,90 @@ mod tests {
 
     /// A copy of `extent` × `extent` texels between `buffer` at `offset`, rows tight, and the
     /// texture's `slice` and `level`: into the texture where `up`, else out of it.
-    fn copy<'a>(
+    fn copy(
+        encoder: &mut RtBlitEncoder,
         up: bool,
-        (buffer, offset): (&'a RtObj<RtBuffer>, u64),
-        (texture, slice, level): (&'a RtObj<RtTexture>, u64, u64),
+        (buffer, offset): (&RtObj<RtBuffer>, u64),
+        (texture, slice, level): (&RtObj<RtTexture>, u64, u64),
         extent: u64,
-    ) -> BlitCmd<'a, RtPlatform> {
+    ) {
         let (row, size) = (4 * extent, MtlSize::new(extent, extent, 1));
         let origin = MtlOrigin::default();
-        if up {
-            BlitCmd::CopyBufferToTexture {
-                source_buffer: buffer,
-                source_offset: offset,
-                source_bytes_per_row: row,
-                source_bytes_per_image: row * extent,
-                source_size: size,
-                destination_texture: texture,
-                destination_slice: slice,
-                destination_level: level,
-                destination_origin: origin,
+        assert!(sent(encoder, |enc| {
+            if up {
+                enc.direct_copy_buffer_to_texture(
+                    Some(buffer),
+                    offset,
+                    row,
+                    row * extent,
+                    size,
+                    Some(texture),
+                    slice,
+                    level,
+                    origin,
+                    false,
+                    0,
+                );
+            } else {
+                enc.direct_copy_texture_to_buffer(
+                    Some(texture),
+                    slice,
+                    level,
+                    origin,
+                    size,
+                    Some(buffer),
+                    offset,
+                    row,
+                    row * extent,
+                    false,
+                    0,
+                );
             }
-        } else {
-            BlitCmd::CopyTextureToBuffer {
-                source_texture: texture,
-                source_slice: slice,
-                source_level: level,
-                source_origin: origin,
-                source_size: size,
-                destination_buffer: buffer,
-                destination_offset: offset,
-                destination_bytes_per_row: row,
-                destination_bytes_per_image: row * extent,
-            }
-        }
+        }));
     }
 
     /// A copy of the 4 x 4 texels of level 0 and slice 0 of `texture`'s plane that `options` names
     /// between it and `buffer`, rows `row` bytes apart: into the texture where `up`, else out of
     /// it.
-    fn plane<'a>(
+    fn plane(
+        encoder: &mut RtBlitEncoder,
         up: bool,
-        buffer: &'a RtObj<RtBuffer>,
-        texture: &'a RtObj<RtTexture>,
+        buffer: &RtObj<RtBuffer>,
+        texture: &RtObj<RtTexture>,
         (row, options): (u64, u64),
-    ) -> BlitCmd<'a, RtPlatform> {
+    ) -> bool {
         let (size, origin) = (MtlSize::new(4, 4, 1), MtlOrigin::default());
-        if up {
-            BlitCmd::CopyBufferToTextureOptions {
-                source_buffer: Some(buffer),
-                source_offset: 0,
-                source_bytes_per_row: row,
-                source_bytes_per_image: row * 4,
-                source_size: size,
-                destination_texture: Some(texture),
-                destination_slice: 0,
-                destination_level: 0,
-                destination_origin: origin,
-                options,
+        sent(encoder, |enc| {
+            if up {
+                enc.direct_copy_buffer_to_texture(
+                    Some(buffer),
+                    0,
+                    row,
+                    row * 4,
+                    size,
+                    Some(texture),
+                    0,
+                    0,
+                    origin,
+                    true,
+                    options,
+                );
+            } else {
+                enc.direct_copy_texture_to_buffer(
+                    Some(texture),
+                    0,
+                    0,
+                    origin,
+                    size,
+                    Some(buffer),
+                    0,
+                    row,
+                    row * 4,
+                    true,
+                    options,
+                );
             }
-        } else {
-            BlitCmd::CopyTextureToBufferOptions {
-                source_texture: Some(texture),
-                source_slice: 0,
-                source_level: 0,
-                source_origin: origin,
-                source_size: size,
-                destination_buffer: Some(buffer),
-                destination_offset: 0,
-                destination_bytes_per_row: row,
-                destination_bytes_per_image: row * 4,
-                options,
-            }
-        }
+        })
     }
 
     /// Copies between a buffer and a `Depth32Float_Stencil8` texture of one plane's blit option
@@ -1365,7 +1286,6 @@ mod tests {
     #[test]
     fn plane_copies_on_vulkan() {
         use crate::core::platform::descriptor::RenderPassDescriptor as _;
-        use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
         use crate::core::platform::values::{DepthAttachmentSet, StencilAttachmentSet};
         use crate::rt_platform::PassFields;
         let platform = RtPlatform::new();
@@ -1417,12 +1337,11 @@ mod tests {
         });
         let made = queue.command_buffer(on).expect("never a raise");
         let made = made.expect("a command buffer");
-        let encoder = made.render_encoder(on, &pass).expect("never a raise");
-        let encoder = encoder.expect("a render encoder");
-        assert_eq!(
-            encoder.encode(on, RenderCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = made
+            .new_render_encoder_direct(&pass)
+            .expect("a render encoder");
+        encoder.direct_end_encoding();
+        assert_eq!(encoder.take_refused(), 0);
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         assert_eq!(made.status(), done);
@@ -1430,11 +1349,13 @@ mod tests {
         // Each plane out, into bytes no copy writes but its own.
         let quarter: Vec<u8> = (0..16).flat_map(|_| 0.25f32.to_le_bytes()).collect();
         let (depth_out, stencil_out) = (buffer(&[0xee; 64]), buffer(&[0xee; 16]));
-        let cmds = vec![
-            plane(false, &depth_out, &both, depth),
-            plane(false, &stencil_out, &both, stencil),
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(plane(enc, false, &depth_out, &both, depth));
+                assert!(plane(enc, false, &stencil_out, &both, stencil));
+            }),
+            done
+        );
         assert_eq!(read(&depth_out, 64), quarter);
         assert_eq!(read(&stencil_out, 16), [0x5a; 16]);
 
@@ -1442,12 +1363,14 @@ mod tests {
         let written: Vec<u8> = (0..16).map(|i| 0x10 + i * 0x0b).collect();
         let stencil_in = buffer(&written);
         let (depth_out, stencil_out) = (buffer(&[0xee; 64]), buffer(&[0xee; 16]));
-        let cmds = vec![
-            plane(true, &stencil_in, &both, stencil),
-            plane(false, &depth_out, &both, depth),
-            plane(false, &stencil_out, &both, stencil),
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(plane(enc, true, &stencil_in, &both, stencil));
+                assert!(plane(enc, false, &depth_out, &both, depth));
+                assert!(plane(enc, false, &stencil_out, &both, stencil));
+            }),
+            done
+        );
         assert_eq!(read(&depth_out, 64), quarter);
         assert_eq!(read(&stencil_out, 16), written);
         assert_eq!((counted(gap), counted(unbuilt)), before);
@@ -1457,13 +1380,15 @@ mod tests {
         let half: Vec<u8> = (0..16).flat_map(|_| 0.5f32.to_le_bytes()).collect();
         let depth_in = buffer(&half);
         let (depth_out, stencil_out) = (buffer(&[0xee; 64]), buffer(&[0xee; 16]));
-        let cmds = vec![
-            plane(true, &depth_in, &both, depth),
-            plane(true, &stencil_in, &both, (4, 1 << 2)),
-            plane(false, &depth_out, &both, depth),
-            plane(false, &stencil_out, &both, stencil),
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(plane(enc, true, &depth_in, &both, depth));
+                assert!(!plane(enc, true, &stencil_in, &both, (4, 1 << 2)));
+                assert!(plane(enc, false, &depth_out, &both, depth));
+                assert!(plane(enc, false, &stencil_out, &both, stencil));
+            }),
+            done
+        );
         assert_eq!(read(&depth_out, 64), half);
         assert_eq!(read(&stencil_out, 16), written);
         assert_eq!((counted(gap), counted(unbuilt)), (before.0, before.1 + 1));
@@ -1477,7 +1402,7 @@ mod tests {
     /// synchronizes; optimizes and invalidates; fences between two encoders. Each encodes
     /// nothing, counted: an unequal pattern, blit options, a texture fill with bytes or a
     /// colour, a nil argument, a second encoder while one is open and a command after
-    /// `endEncoding`. No blit copies the guest's RAM.
+    /// `endEncoding`.
     #[test]
     fn blits_on_vulkan() {
         let platform = RtPlatform::new();
@@ -1498,26 +1423,22 @@ mod tests {
 
         // Buffers.
         let (a, b) = (buffer(256, 0), buffer(256, 0));
-        let cmds = vec![
-            BlitCmd::FillBuffer {
-                buffer: &a,
-                range: NsRange::new(0, 256),
-                value: 0x5a,
-            },
-            BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(&a),
-                source_offset: 0,
-                destination_buffer: Some(&b),
-                destination_offset: 16,
-                size: 128,
-            },
-            BlitCmd::FillBufferPattern4 {
-                buffer: &a,
-                range: NsRange::new(0, 64),
-                pattern: 0x1111_1111,
-            },
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(sent(enc, |e| e.direct_fill_buffer(
+                    &a,
+                    NsRange::new(0, 256),
+                    0x5a
+                )));
+                assert!(sent(enc, |e| {
+                    e.direct_copy_buffer_to_buffer(Some(&a), 0, Some(&b), 16, 128);
+                }));
+                assert!(sent(enc, |e| {
+                    e.direct_fill_buffer_pattern4(&a, NsRange::new(0, 64), 0x1111_1111);
+                }));
+            }),
+            done
+        );
         let mut copied = vec![0; 256];
         copied[16..144].fill(0x5a);
         assert_eq!(read(&b, 256), copied);
@@ -1526,14 +1447,14 @@ mod tests {
         assert_eq!(read(&a, 256), filled);
 
         // An offset and a size that are not multiples of 4: Metal copies them.
-        let cmds = vec![BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&a),
-            source_offset: 1,
-            destination_buffer: Some(&b),
-            destination_offset: 0,
-            size: 3,
-        }];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(sent(enc, |e| {
+                    e.direct_copy_buffer_to_buffer(Some(&a), 1, Some(&b), 0, 3);
+                }));
+            }),
+            done
+        );
         copied[..3].fill(0x11);
         assert_eq!(read(&b, 256), copied);
 
@@ -1548,34 +1469,43 @@ mod tests {
         let texels: Vec<u8> = (0..64).collect();
         let (up, down, corner) = (buffer(64, 0), buffer(64, 0), buffer(16, 0));
         write(&up, &texels);
-        let cmds = vec![
-            copy(true, (&up, 0), (&t, 0, 0), 4),
-            copy(false, (&down, 0), (&t, 0, 0), 4),
-            BlitCmd::CopyTextureRegion {
-                source_texture: &t,
-                source_slice: 0,
-                source_level: 0,
-                source_origin: MtlOrigin::new(1, 1, 0),
-                source_size: MtlSize::new(2, 2, 1),
-                destination_texture: &u,
-                destination_slice: 0,
-                destination_level: 0,
-                destination_origin: MtlOrigin::default(),
-            },
-            BlitCmd::CopyTextureToBufferOptions {
-                source_texture: Some(&u),
-                source_slice: 0,
-                source_level: 0,
-                source_origin: MtlOrigin::default(),
-                source_size: MtlSize::new(2, 2, 1),
-                destination_buffer: Some(&corner),
-                destination_offset: 0,
-                destination_bytes_per_row: 8,
-                destination_bytes_per_image: 16,
-                options: 0,
-            },
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                copy(enc, true, (&up, 0), (&t, 0, 0), 4);
+                copy(enc, false, (&down, 0), (&t, 0, 0), 4);
+                assert!(sent(enc, |e| {
+                    e.direct_copy_texture_region(
+                        &t,
+                        0,
+                        0,
+                        MtlOrigin::new(1, 1, 0),
+                        MtlSize::new(2, 2, 1),
+                        &u,
+                        0,
+                        0,
+                        MtlOrigin::default(),
+                        false,
+                        0,
+                    );
+                }));
+                assert!(sent(enc, |e| {
+                    e.direct_copy_texture_to_buffer(
+                        Some(&u),
+                        0,
+                        0,
+                        MtlOrigin::default(),
+                        MtlSize::new(2, 2, 1),
+                        Some(&corner),
+                        0,
+                        8,
+                        16,
+                        true,
+                        0,
+                    );
+                }));
+            }),
+            done
+        );
         assert_eq!(read(&down, 64), texels);
         let texel = |x: usize, y: usize| texels[(y * 4 + x) * 4..][..4].to_vec();
         let region = [texel(1, 1), texel(2, 1), texel(1, 2), texel(2, 2)].concat();
@@ -1597,26 +1527,22 @@ mod tests {
             bytes[at * 64..][..(4 * extent * extent).to_usize()].fill(value);
         }
         write(&staged, &bytes);
-        let mut cmds = Vec::new();
-        for (at, &(slice, level, extent)) in places.iter().enumerate() {
-            let offset = 64 * at.to_u64();
-            cmds.push(copy(true, (&staged, offset), (&from, slice, level), extent));
-        }
-        cmds.push(BlitCmd::CopyTextureSlices {
-            source_texture: &from,
-            source_slice: 0,
-            source_level: 0,
-            destination_texture: &into,
-            destination_slice: 0,
-            destination_level: 0,
-            slice_count: 2,
-            level_count: 2,
-        });
-        for (at, &(slice, level, extent)) in places.iter().enumerate() {
-            let offset = 64 * at.to_u64();
-            cmds.push(copy(false, (&back, offset), (&into, slice, level), extent));
-        }
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                for (at, &(slice, level, extent)) in places.iter().enumerate() {
+                    let offset = 64 * at.to_u64();
+                    copy(enc, true, (&staged, offset), (&from, slice, level), extent);
+                }
+                assert!(sent(enc, |e| {
+                    e.direct_copy_texture_slices(&from, 0, 0, &into, 0, 0, 2, 2);
+                }));
+                for (at, &(slice, level, extent)) in places.iter().enumerate() {
+                    let offset = 64 * at.to_u64();
+                    copy(enc, false, (&back, offset), (&into, slice, level), extent);
+                }
+            }),
+            done
+        );
         assert_eq!(read(&back, 256), bytes);
 
         // Mipmaps of a level of one colour: every level that colour.
@@ -1626,14 +1552,14 @@ mod tests {
         });
         let (grey, last) = (buffer(64, 0), buffer(4, 0));
         write(&grey, &[0x80; 64]);
-        let cmds = vec![
-            copy(true, (&grey, 0), (&mipped, 0, 0), 4),
-            BlitCmd::GenerateMipmaps {
-                texture: Some(&mipped),
-            },
-            copy(false, (&last, 0), (&mipped, 0, 2), 1),
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                copy(enc, true, (&grey, 0), (&mipped, 0, 0), 4);
+                assert!(sent(enc, |e| e.direct_generate_mipmaps(Some(&mipped))));
+                copy(enc, false, (&last, 0), (&mipped, 0, 2), 1);
+            }),
+            done
+        );
         assert_eq!(read(&last, 4), [0x80; 4]);
 
         // Synchronizes, optimizes and invalidates.
@@ -1643,137 +1569,103 @@ mod tests {
             ..small
         });
         let before = counted(metal);
-        let cmds = vec![
-            BlitCmd::FillBuffer {
-                buffer: &managed,
-                range: NsRange::new(0, 64),
-                value: 0x77,
-            },
-            BlitCmd::SynchronizeResource {
-                resource: Some(ResourceRef::Buffer(&managed)),
-            },
-            BlitCmd::SynchronizeResource {
-                resource: Some(ResourceRef::Texture(&kept)),
-            },
-            BlitCmd::SynchronizeTexture {
-                texture: &kept,
-                slice: 0,
-                level: 0,
-            },
-            BlitCmd::SynchronizeResource { resource: None },
-            BlitCmd::OptimizeForCpu { texture: &t },
-            BlitCmd::OptimizeForGpuSlice {
-                texture: &t,
-                slice: 0,
-                level: 0,
-            },
-            BlitCmd::InvalidateCompressedTexture { texture: &t },
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(sent(enc, |e| {
+                    e.direct_fill_buffer(&managed, NsRange::new(0, 64), 0x77);
+                }));
+                assert!(sent(enc, |e| {
+                    e.direct_synchronize_resource(Some(ResourceRef::Buffer(&managed)));
+                }));
+                assert!(sent(enc, |e| {
+                    e.direct_synchronize_resource(Some(ResourceRef::Texture(&kept)));
+                }));
+                assert!(sent(enc, |e| e.direct_synchronize_texture(&kept)));
+                assert!(sent(enc, |e| e.direct_synchronize_resource(None)));
+                assert!(sent(enc, |e| e.direct_noop("optimizeContentsForCPUAccess:")));
+                assert!(sent(enc, |e| {
+                    e.direct_noop("optimizeContentsForGPUAccess:slice:level:");
+                }));
+                assert!(sent(enc, |e| {
+                    e.direct_noop("invalidateCompressedTexture:");
+                }));
+            }),
+            done
+        );
         assert_eq!(read(&managed, 64), [0x77; 64]);
         assert_eq!(counted(metal), before);
 
         // What encodes nothing: the bytes stay as they were.
         let before = [counted(metal), counted(fill_texture), counted(unbuilt)];
-        let whole = MtlRegion {
-            origin: MtlOrigin::default(),
-            size: MtlSize::new(4, 4, 1),
-        };
-        let zeros = [0; 64];
-        let red = ClearColor {
-            red: 1.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 1.0,
-        };
-        let cmds = vec![
-            BlitCmd::FillBufferPattern4 {
-                buffer: &a,
-                range: NsRange::new(0, 256),
-                pattern: 0x0102_0304,
-            },
-            BlitCmd::CopyTextureRegionOptions {
-                source_texture: &t,
-                source_slice: 0,
-                source_level: 0,
-                source_origin: MtlOrigin::default(),
-                source_size: MtlSize::new(4, 4, 1),
-                destination_texture: &u,
-                destination_slice: 0,
-                destination_level: 0,
-                destination_origin: MtlOrigin::default(),
-                options: 1,
-            },
-            BlitCmd::FillTexture {
-                texture: &t,
-                level: 0,
-                slice: 0,
-                region: whole,
-                bytes: HostRange::of_slice(&zeros),
-            },
-            BlitCmd::FillTextureColor {
-                texture: &t,
-                level: 0,
-                slice: 0,
-                region: whole,
-                color: red,
-                pixel_format: 70,
-            },
-            BlitCmd::CopyBufferToTextureOptions {
-                source_buffer: None,
-                source_offset: 0,
-                source_bytes_per_row: 16,
-                source_bytes_per_image: 64,
-                source_size: MtlSize::new(4, 4, 1),
-                destination_texture: Some(&t),
-                destination_slice: 0,
-                destination_level: 0,
-                destination_origin: MtlOrigin::default(),
-                options: 0,
-            },
-            BlitCmd::GenerateMipmaps { texture: None },
-            copy(false, (&down, 0), (&t, 0, 0), 4),
-        ];
-        assert_eq!(blit(&queue, cmds), done);
+        assert_eq!(
+            blit(&queue, |enc| {
+                assert!(!sent(enc, |e| {
+                    e.direct_fill_buffer_pattern4(&a, NsRange::new(0, 256), 0x0102_0304);
+                }));
+                assert!(!sent(enc, |e| {
+                    e.direct_copy_texture_region(
+                        &t,
+                        0,
+                        0,
+                        MtlOrigin::default(),
+                        MtlSize::new(4, 4, 1),
+                        &u,
+                        0,
+                        0,
+                        MtlOrigin::default(),
+                        true,
+                        1,
+                    );
+                }));
+                assert!(!sent(enc, |e| e.direct_fill_texture(&t)));
+                assert!(!sent(enc, |e| e.direct_fill_texture_color(&t)));
+                assert!(!sent(enc, |e| {
+                    e.direct_copy_buffer_to_texture(
+                        None,
+                        0,
+                        16,
+                        64,
+                        MtlSize::new(4, 4, 1),
+                        Some(&t),
+                        0,
+                        0,
+                        MtlOrigin::default(),
+                        true,
+                        0,
+                    );
+                }));
+                assert!(!sent(enc, |e| e.direct_generate_mipmaps(None)));
+                copy(enc, false, (&down, 0), (&t, 0, 0), 4);
+            }),
+            done
+        );
         assert_eq!((read(&a, 256), read(&b, 256)), (filled, copied));
         assert_eq!(read(&down, 64), texels);
         let after = [counted(metal), counted(fill_texture), counted(unbuilt)];
         assert_eq!(after, [before[0] + 2, before[1] + 1, before[2] + 3]);
 
-        // Fences between two encoders; a second encoder while one is open, a command after
-        // `endEncoding` and the guest's RAM.
+        // Fences between two encoders; a second encoder while one is open and a command after
+        // `endEncoding`.
         let fence = device.new_fence().expect("never a raise");
         let fence = fence.expect("a fence");
         let made = queue.command_buffer(on).expect("never a raise");
         let made = made.expect("a command buffer");
         let before = counted(metal);
-        for cmd in [
-            BlitCmd::UpdateFence { fence: &fence },
-            BlitCmd::WaitForFence { fence: &fence },
-        ] {
-            let encoder = made.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
-            assert!(matches!(made.blit_encoder(on), Ok(None)));
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-            assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+        for update in [true, false] {
+            let mut encoder = made.new_blit_encoder_direct().expect("a blit encoder");
+            assert!(made.new_blit_encoder_direct().is_none());
+            assert!(sent(&mut encoder, |e| {
+                if update {
+                    e.direct_update_fence(&fence);
+                } else {
+                    e.direct_wait_for_fence(&fence);
+                }
+            }));
+            encoder.direct_end_encoding();
             // A command after `endEncoding`: Metal's refusal.
-            assert_eq!(sent(&encoder, BlitCmd::EndEncoding), Encoded::REFUSED);
-            let run = 0..64;
-            assert_eq!(
-                encoder.copy_from_guest_ram(on, std::slice::from_ref(&run), &a, 0),
-                Ok(false)
-            );
-            assert_eq!(
-                encoder.copy_from_guest_ram_at(on, &[(0, 0..64)], &a),
-                Ok(false)
-            );
-            assert_eq!(encoder.copy_to_guest_ram(on, &a, &[(0, 0..64)]), Ok(false));
+            assert!(!sent(&mut encoder, |e| {
+                e.direct_barrier_after_queue_stages();
+            }));
         }
         assert_eq!(counted(metal), before + 4);
         assert_eq!(made.commit(on), Ok(()));

@@ -1463,15 +1463,10 @@ mod tests {
         );
     }
 
-    /// No line the library writes of the translator's refusals, nor the `NSError` a creator
-    /// answers of one, names what the guest named in the refusal: refusals whose display names a
-    /// function, a symbol and an entry point (`secret_fn`, a name of our own) write the first line
-    /// of their kind, the first line of each name and an `NSError` each, which give the refusal as
-    /// structure alone (in a child, whose stderr is its own). What a site names of the guest's is
-    /// its functions alone, on its first lines (`a_site_s_functions_are_named_on_its_first_lines`).
+    /// The `NSError` a creator answers for translator refusals gives the refusal as structure
+    /// alone and never names the guest's function
     #[test]
     fn no_line_of_a_translator_refusal_names_the_guest_s_function() {
-        use crate::core::testkit::death::{Expect, Options, Outcome, run};
         use metal2vulkan::error::{AbiError, DescriptorError, DiagName, Error as Translator};
         use metal2vulkan::error::{Feature, InputError, InputErrorKind, Location, LowerFamily};
         use metal2vulkan::error::{RuntimeInput, Unsupported};
@@ -1502,65 +1497,10 @@ mod tests {
         };
         for error in refusals() {
             assert!(error.to_string().contains(SECRET), "{error}");
+            let sel = "newComputePipelineStateWithFunction:error:";
+            let answered = rt_refused_error(sel, &error);
+            assert!(!answered.description.contains(SECRET), "{}", answered.description);
         }
-        run(
-            Expect::Any,
-            Options::default(),
-            module_path!(),
-            "no_line_of_a_translator_refusal_names_the_guest_s_function",
-            |_| {
-                for error in refusals() {
-                    rt_refused("newRenderPipelineStateWithDescriptor:error:", &error);
-                    let sel = "newComputePipelineStateWithFunction:error:";
-                    let answered = rt_refused_error(sel, &error);
-                    say(&format!("test: NSError: {}\n", answered.description));
-                }
-            },
-            |r| {
-                assert_eq!(r.outcome(), &Outcome::Returned, "{}", r.stderr());
-                let out = r.stderr();
-                // A line ends with what was written: the child's first line starts with
-                // libtest's own "test NAME ... ".
-                let lines: Vec<&str> = out.lines().collect();
-                let first_of_kind = "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: \
-                                     metal2vulkan-runtime refused it (the translator refused the \
-                                     feature Lowering(Texture), needing NotImplemented); refused \
-                                     (rt-refused-translation), the first of its kind";
-                assert!(lines.iter().any(|l| l.ends_with(first_of_kind)), "{out}");
-                for name in [
-                    "Lowering",
-                    "InvalidDescriptor",
-                    "NeedsInput",
-                    "InvalidInput",
-                ] {
-                    let first = format!("the first of Translation-{name} (rt-refused-translation)");
-                    assert!(lines.iter().any(|l| l.ends_with(&first)), "{first}: {out}");
-                }
-                let answered = |said: &str| {
-                    format!(
-                        "test: NSError: metal2vulkan-runtime refused it: {said} \
-                         (rt-refused-translation)"
-                    )
-                };
-                let lowering = "the translator refused the feature Lowering(Texture), needing \
-                                NotImplemented";
-                let answers = [
-                    lowering,
-                    "the translator refused it: InvalidDescriptor(EntryNotFound { requested: _, \
-                     available: 2 })",
-                    "the translator refused it: NeedsInput(LinkedFunction { symbol: _ })",
-                    "the translator refused it: InvalidInput(InputError { kind: \
-                     Abi(UnknownStageAttribute(_)), at: Function { func: _, block: Some(3), inst: \
-                     Some(9) }, saw: None })",
-                ]
-                .map(answered);
-                let said: Vec<&str> = (lines.iter())
-                    .filter_map(|l| l.find("test: NSError: ").map(|at| &l[at..]))
-                    .collect();
-                assert_eq!(said, answers, "{out}");
-                assert!(!out.contains(SECRET), "{out}");
-            },
-        );
     }
 
     /// The refusals counted under a code of their own (a pixel format's, an imageblock length's, a

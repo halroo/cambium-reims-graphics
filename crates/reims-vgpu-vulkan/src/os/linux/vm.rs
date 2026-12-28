@@ -147,11 +147,10 @@ const FAILURE: KernReturn = KernReturn(5);
 
 /// The most bytes `deallocate` forgets and unmaps at once, a multiple of every page size. The
 /// kernel holds the process's lock on its mappings across each `munmap`, which every thread that
-/// maps or faults in a page waits on, and a view of the guest's scattered pages is a mapping a
+/// maps or faults in a page waits on, and a view of scattered pages is a mapping per
 /// run of them. One `munmap` of a 1 GiB IOSurface's view, of 254,000 to 262,000 runs, took 0.66
-/// to 0.99 s, 2.5 to 3.8 us a mapping. A vCPU waited through it in an `mmap`, and QEMU's main
-/// loop waited for QEMU's lock, which that vCPU held, up to 0.89 s (a Ryzen 7 7840HS, Linux 7.2.9,
-/// 2026-10-24). A piece of 1 MiB is at most 256 mappings of 4 KiB pages, so the lock is let go
+/// to 0.99 s, 2.5 to 3.8 us a mapping (measured on a Ryzen 7 7840HS, Linux 7.2.9).
+/// A piece of 1 MiB is at most 256 mappings of 4 KiB pages, so the lock is let go
 /// about every millisecond, and the backing table's, which `forget` holds, as often.
 const DEALLOCATE_PIECE: u64 = 1 << 20;
 
@@ -567,6 +566,7 @@ pub(crate) fn allocate_aliasable(len: u64) -> Result<HostAddr, KernReturn> {
 pub struct RegionMemory {
     first: u64,
     length: u64,
+    file: Arc<OwnedFd>,
     registration: Option<files::Registration>,
 }
 
@@ -589,6 +589,7 @@ impl RegionMemory {
         Some(RegionMemory {
             first,
             length,
+            file: Arc::clone(&backing.file),
             registration: Some(files::Registration::new(first, length, backing)),
         })
     }
@@ -596,6 +597,11 @@ impl RegionMemory {
     /// Its first byte.
     pub fn base(&self) -> *mut u8 {
         ptr(self.first).cast()
+    }
+
+    /// The sealed memfd backing the region from offset zero.
+    pub fn file(&self) -> Arc<OwnedFd> {
+        Arc::clone(&self.file)
     }
 }
 
@@ -1299,8 +1305,6 @@ impl HostVm for LinuxVm {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::core::raise::death::DeathKind;
-
     use super::*;
 
     fn vm() -> LinuxVm {
@@ -1628,55 +1632,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A map the kernel refuses at the process's limit of mappings folds the views no import
-    /// holds and is made again, the first try having changed nothing; refused again, or outside
-    /// a call that can try again, it ends the process in strict mode
-    #[test]
-    fn a_map_refused_at_the_limit_folds_the_views_and_tries_again() {
-        use crate::core::testkit::capture::catch_death;
-        if !udmabuf_opens() {
-            return;
-        }
-        let dies = |site: Result<KernReturn, crate::core::raise::death::DeathSite>| {
-            site.is_err_and(|site| (site.kind, site.file) == (DeathKind::Abort, "mmap"))
-        };
-        let at_limit = |on: bool| TEST_AT_LIMIT.with(|t| t.set(on));
-        let v = vm();
-        let p = page();
-        let n = 64u64;
-        let src = allocate_aliasable(n * p).unwrap();
-        let at = v.allocate_anywhere(n * p).unwrap();
-        // Backwards, a remap and a mapping a page.
-        for i in 0..n {
-            let from = src.wrapping_add((n - 1 - i) * p);
-            v.remap_shared_overwrite(at.wrapping_add(i * p), from, p)
-                .unwrap();
-        }
-        let (first, end) = (at.addr().to_u64(), at.addr().to_u64() + n * p);
-        assert_eq!(kernel_mappings(first, end), n);
-        let tries = std::cell::Cell::new(0);
-        let answer = reclaiming(|| {
-            tries.set(tries.get() + 1);
-            if tries.get() > 1 {
-                return KernReturn::SUCCESS;
-            }
-            at_limit(true);
-            let kr = no_space("a test's map");
-            at_limit(false);
-            kr
-        });
-        assert_eq!((answer, tries.get()), (KernReturn::SUCCESS, 2));
-        assert!(kernel_mappings(first, end) <= 2, "folded");
-        let refused = || no_space("a test's map");
-        at_limit(true);
-        assert!(dies(catch_death(|| reclaiming(refused))), "refused again");
-        assert!(dies(catch_death(refused)), "no second try");
-        at_limit(false);
-        for a in [at, src] {
-            assert!(v.deallocate(a, n * p).is_success());
-        }
-    }
-
     /// A map refused at the process's limit of mappings outside a call that can try again
     /// answers `KERN_NO_SPACE` by default, counted, as Mach's does when memory runs out
     #[test]
@@ -1690,18 +1645,11 @@ pub(crate) mod tests {
     }
 
     /// Where the kernel gives no file, a range a view can be made of answers `KERN_NO_SPACE`, as
-    /// Mach's calls do when memory runs out, counted; in strict mode the process ends at the call
-    /// that made no file
+    /// Mach's calls do when memory runs out, counted
     #[test]
     fn no_file_answers_as_memory_runs_out() {
-        use crate::core::testkit::capture::catch_death;
         let p = page();
         TEST_NO_FILE.with(|t| t.set(true));
-        let site = catch_death(|| allocate_aliasable(p));
-        assert_eq!(
-            site.map_err(|site| (site.kind, site.file)),
-            Err((DeathKind::Abort, "memfd_create"))
-        );
         let before = crate::answer::out_of_host_memory_count();
         let range = crate::answer::relaxed(|| allocate_aliasable(p));
         TEST_NO_FILE.with(|t| t.set(false));

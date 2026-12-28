@@ -199,8 +199,7 @@
 //!   sync after the last of them completed. Any other sync writes each chunk its uses reach from
 //!   the pages as they are, with no compare; a chunk it does not reach keeps what an earlier sync
 //!   wrote until a commit that reaches it. So the CPU and the command buffers committed after a
-//!   write read the pages' bytes, as the M3 Max, the 5300M and the UHD 630 answer
-//!   (docs/graphics-kext/dgpu-oracle.md, Q38). A completion writes nothing of such a copy. Within a
+//!   write read the pages' bytes, as the M3 Max, the 5300M and the UHD 630 answer. A completion writes nothing of such a copy. Within a
 //!   command buffer, and between command buffers in flight at once, a read after the GPU's write
 //!   sees the write until the next commit that uses the copy, which writes over it, that of work
 //!   still in flight among it.
@@ -237,12 +236,14 @@
 //! [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits declared to rt
 //! ([`DECLARATIONS_CODE`]), with the commits that declared one ([`DECLARING_COMMITS_CODE`]).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::sync::{OnceLock, atomic::AtomicU32};
 
 use metal2vulkan_runtime as rt;
 
@@ -367,8 +368,7 @@ pub const READ_ONLY_KIB_CODE: &str = "rt-copied-read-only-kib";
 
 /// The code whose count is the render passes with an attachment over a copy whose writes are
 /// dropped ([`store_outs`]): the 5300M and the UHD 630 complete such a pass, its store dropped
-/// with the copy's other writes, as rt's does; the M3 Max faults it
-/// (docs/graphics-kext/dgpu-oracle.md, Q38).
+/// with the copy's other writes, as rt's does; the M3 Max faults it.
 pub const STORE_OUTS_CODE: &str = "rt-copied-store-outs";
 
 /// The code whose count is the nanoseconds the copies' syncs took, on the committing thread and
@@ -457,6 +457,204 @@ fn gauge_rose(gauge: &[AtomicU64; 2], code: &'static str, bytes: u64) {
     if kib > was {
         crate::answer::count_kind_by(code, kib - was);
     }
+}
+
+/// Optional observer notified with `(home_addr, len)` when a GPU write merges non-zero diffs back.
+static MERGE_OBSERVER: std::sync::OnceLock<Arc<dyn Fn(usize, usize) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Registers an observer invoked after GPU writes merge changed bytes back into host pages.
+pub fn register_merge_observer(observer: Arc<dyn Fn(usize, usize) + Send + Sync>) {
+    let _ = MERGE_OBSERVER.set(observer);
+}
+
+thread_local! {
+    /// Marks `Copied::new` imports whose `home` pages were freshly zeroed/hole-punched, so
+    /// creation avoids faulting sparse zero shmem/anon pages on the CPU.
+    static ZEROED_HOME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with `ZEROED_HOME` set so any `Copied` import created inside skips reading/faulting
+/// known-zero `home` pages and leaves `base` lazily zero-paged.
+pub fn importing_zeroed_home<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ZEROED_HOME.set(self.0);
+        }
+    }
+    let prev = ZEROED_HOME.replace(true);
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Attaches the shared `RgfxSurfaceHeader` (`seed` at `+8`, `cpuGen` at `+16`) at
+/// `home_addr + header_offset` to the live [`Copied`] whose `home` begins at `home_addr`, covering
+/// `[0, pixel_bytes)`.
+///
+/// # Safety
+///
+/// `home_addr + header_offset .. home_addr + header_offset + 24` must lie inside the mapped
+/// `home` allocation of that [`Copied`] block, 8-byte aligned, for the lifetime of the copy.
+pub unsafe fn bind_surface_header_at(home_addr: usize, pixel_bytes: usize, header_offset: usize) {
+    if !any() {
+        return;
+    }
+    let found = {
+        let copies = COPIES.lock();
+        copies.values().find_map(|entry| {
+            entry
+                .copy
+                .upgrade()
+                .filter(|c| c.home.as_ptr().addr() == home_addr)
+        })
+    };
+    let Some(copied) = found else {
+        return;
+    };
+    if pixel_bytes > copied.len || header_offset.saturating_add(24) > copied.len {
+        return;
+    }
+    // SAFETY: caller guarantees `header_offset + 24 <= copied.len` and 8-byte alignment.
+    let base_ptr = unsafe { copied.home.as_ptr().add(header_offset) };
+    if !base_ptr.addr().is_multiple_of(8) {
+        return;
+    }
+    let seed_ptr = NonNull::new(unsafe { base_ptr.add(8).cast::<AtomicU32>() });
+    let cpu_gen_ptr = NonNull::new(unsafe { base_ptr.add(16).cast::<AtomicU64>() });
+    if let (Some(seed_ptr), Some(cpu_gen_ptr)) = (seed_ptr, cpu_gen_ptr) {
+        let pixel_full_chunks = u32::try_from(pixel_bytes / CHUNK).unwrap_or(u32::MAX);
+        let pixel_end_chunk = u32::try_from(pixel_bytes.div_ceil(CHUNK)).unwrap_or(u32::MAX);
+        let _ = copied.surface_epoch.set(SurfaceCpuEpoch {
+            seed_ptr,
+            cpu_gen_ptr,
+            pixel_full_chunks,
+            pixel_end_chunk,
+            synced_gen: AtomicU64::new(0),
+        });
+    }
+}
+
+/// Shared CPU-write epoch (`RgfxSurfaceHeader::seed` at `+8` and `cpuGen` at `+16`) inside an
+/// `IOSurface` shadow block.
+struct SurfaceCpuEpoch {
+    seed_ptr: NonNull<AtomicU32>,
+    cpu_gen_ptr: NonNull<AtomicU64>,
+    pixel_full_chunks: u32,
+    pixel_end_chunk: u32,
+    synced_gen: AtomicU64,
+}
+
+impl SurfaceCpuEpoch {
+    #[inline]
+    fn load_gen(&self) -> u64 {
+        // SAFETY: pointers lie inside `Copied::home`, mapped until `Copied::drop` runs `release`.
+        let cpu_gen = unsafe { self.cpu_gen_ptr.as_ref().load(Ordering::Acquire) };
+        let seed = u64::from(unsafe { self.seed_ptr.as_ref().load(Ordering::Acquire) });
+        cpu_gen ^ (seed.rotate_left(32))
+    }
+}
+
+/// Half-open 4 KiB chunk span `[start, end)` inside a [`Copied`] block.
+pub(super) type ChunkSpan = (u32, u32);
+
+/// Live 4 KiB chunk reference counts for buffers sub-allocated inside an `RtHeap` over a
+/// [`Copied`] block, so an escaped pool slab only syncs chunks holding live resources.
+pub(super) struct HeapLiveChunks {
+    base_chunk: u32,
+    counts: Mutex<Box<[u32]>>,
+}
+
+impl HeapLiveChunks {
+    pub(super) fn new(copied: &Copied, byte_offset: u64, byte_len: u64) -> Arc<Self> {
+        let (start, end) = copied.chunk_span(byte_offset, byte_len);
+        let len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+        Arc::new(Self {
+            base_chunk: start,
+            counts: Mutex::new(vec![0_u32; len].into_boxed_slice()),
+        })
+    }
+
+    pub(super) fn acquire(
+        self: &Arc<Self>,
+        heap_byte_offset: u64,
+        rel_offset: u64,
+        byte_len: u64,
+    ) -> Option<HeapChunkLease> {
+        if byte_len == 0 {
+            return None;
+        }
+        let abs_start = heap_byte_offset.checked_add(rel_offset)?;
+        let abs_end = abs_start.checked_add(byte_len)?;
+        let start_chunk = u32::try_from(abs_start / (CHUNK as u64)).ok()?;
+        let end_chunk = u32::try_from(abs_end.div_ceil(CHUNK as u64)).ok()?;
+        let rel_start = usize::try_from(start_chunk.checked_sub(self.base_chunk)?).ok()?;
+        let rel_end = usize::try_from(end_chunk.checked_sub(self.base_chunk)?).ok()?;
+        let mut counts = self.counts.lock();
+        let slice = counts.get_mut(rel_start..rel_end)?;
+        for c in slice {
+            *c = c.saturating_add(1);
+        }
+        drop(counts);
+        Some(HeapChunkLease {
+            live: Arc::clone(self),
+            rel_start,
+            rel_end,
+        })
+    }
+
+    pub(super) fn live_ranges(&self) -> Vec<ChunkSpan> {
+        let counts = self.counts.lock();
+        let mut ranges = Vec::new();
+        let mut i = 0;
+        while i < counts.len() {
+            if counts[i] == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < counts.len() && counts[i] > 0 {
+                i += 1;
+            }
+            ranges.push((
+                self.base_chunk.saturating_add(start as u32),
+                self.base_chunk.saturating_add(i as u32),
+            ));
+        }
+        ranges
+    }
+}
+
+/// RAII lease releasing a placed buffer's chunks from [`HeapLiveChunks`] when dropped.
+pub(super) struct HeapChunkLease {
+    live: Arc<HeapLiveChunks>,
+    rel_start: usize,
+    rel_end: usize,
+}
+
+impl Drop for HeapChunkLease {
+    fn drop(&mut self) {
+        let mut counts = self.live.counts.lock();
+        if let Some(slice) = counts.get_mut(self.rel_start..self.rel_end) {
+            for c in slice {
+                *c = c.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Payload stored inside `EscapedCopy` (`Arc<dyn Any + Send + Sync>`) to preserve exact sub-range
+/// tracking for escaped buffers and pool-slab heaps.
+pub(super) enum EscapedEntry {
+    Fixed {
+        copied: Arc<Copied>,
+        chunks: ChunkSpan,
+    },
+    Heap {
+        copied: Arc<Copied>,
+        live: Arc<HeapLiveChunks>,
+    },
 }
 
 /// A live copy as [`COPIES`] keeps it: as its holders hold it, and a copy just made held here too
@@ -654,9 +852,16 @@ pub(super) unsafe fn import(
     Ok(taken)
 }
 
+/// Number of currently live `Copied` shadow buffers in this process (`0` on zero-copy DMA-BUF).
+#[inline]
+pub fn live_count() -> usize {
+    LIVE.load(Ordering::Relaxed)
+}
+
 /// Whether a copy is live.
+#[inline]
 pub(super) fn any() -> bool {
-    LIVE.load(Ordering::Acquire) > 0
+    live_count() != 0
 }
 
 /// Whether the block `id` is a live copy whose GPU writes are dropped ("Writes dropped").
@@ -735,6 +940,17 @@ enum Ranges {
 }
 
 impl Ranges {
+    fn union_from(&mut self, other: &Self) {
+        match other {
+            Self::All => *self = Self::All,
+            Self::Known(ranges) => {
+                for bytes in ranges {
+                    self.add(bytes.clone());
+                }
+            }
+        }
+    }
+
     /// No bytes.
     const EMPTY: Self = Self::Known(Vec::new());
 
@@ -798,8 +1014,9 @@ impl Ranges {
 /// The copies a command buffer uses, each once, with the ranges it can read or write ("Synced
 /// for the command buffers that use it"), noted by its encoders as they set or declare an object
 /// over one, and taken at its commit.
-#[derive(Clone, Default)]
-pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
+/// Encoders share the enclosing recording. The list needs no separate lifetime.
+#[derive(Default)]
+pub struct Used(Mutex<Vec<CopyUse>>);
 
 impl Used {
     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
@@ -996,7 +1213,16 @@ impl Used {
     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
     /// over one.
     pub(super) fn heap(&self, heap: &RtHeap) {
-        self.add(heap.copied(), true);
+        if let Some((copied, span)) = heap.copied() {
+            self.add_chunks(copied, true, &[span]);
+        }
+    }
+
+    fn add_chunks(&self, copied: &Arc<Copied>, writes: bool, spans: &[ChunkSpan]) {
+        let bytes = |&(start, end): &ChunkSpan| {
+            u64::from(start) * CHUNK as u64..u64::from(end) * CHUNK as u64
+        };
+        self.add_ranges(copied, writes, 0, spans.iter().map(bytes));
     }
 
     /// The command buffer declares `resource` for `usage` (`useResource:usage:`): its byte span
@@ -1019,15 +1245,37 @@ impl Used {
         &self,
         escapes: &crate::core::platform::command::EscapedCopies,
         writes: bool,
-    ) -> Vec<Arc<Copied>> {
-        let mut escaped = Vec::new();
+    ) -> (Vec<Arc<Copied>>, Vec<CopyUse>) {
+        let escaped = Used::default();
+        let add = |copied: &Arc<Copied>, spans: &[ChunkSpan]| {
+            if spans.iter().any(|(start, end)| start < end) {
+                self.add_chunks(copied, writes, spans);
+                escaped.add_chunks(copied, writes, spans);
+            }
+        };
         for copy in escapes.copies() {
-            if let Ok(copied) = copy.downcast::<Copied>() {
+            if let Some(entry) = copy.downcast_ref::<EscapedEntry>() {
+                match entry {
+                    EscapedEntry::Fixed { copied, chunks } => add(copied, &[*chunks]),
+                    EscapedEntry::Heap { copied, live } => add(copied, &live.live_ranges()),
+                }
+            } else if let Ok(copied) = copy.downcast::<Copied>() {
                 self.add(Some(&copied), writes);
-                escaped.push(copied);
+                escaped.add(Some(&copied), writes);
             }
         }
-        escaped
+        let uses = escaped.take();
+        (uses.iter().map(|u| Arc::clone(&u.copied)).collect(), uses)
+    }
+
+    /// Writable copies already named by the encoded prefix before an external signal.
+    pub(super) fn signal_writes(&self) -> Vec<CopyUse> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|u| u.is_written() && u.copied.kind == Kind::Merges)
+            .cloned()
+            .collect()
     }
 
     /// The copies used, taken: none is used since.
@@ -1332,6 +1580,8 @@ impl Pending {
 pub(super) struct Taken(Vec<(Arc<Pending>, Ranges)>);
 
 impl Taken {
+    pub(super) const EMPTY: Taken = Taken(Vec::new());
+
     /// Names again what was taken, for the next commit that uses each buffer: rt's commit was
     /// refused, and rt's ranges are named still.
     pub(super) fn give_back(self) {
@@ -1366,6 +1616,104 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
     Taken(taken)
 }
 
+/// Binds backing work to a real external signal. The escaped set is captured at commit,
+/// when raw-address users enter the same retention and cache-coherence path as named uses.
+pub(super) fn signal_visibility(
+    visibility: rt::EventSignalVisibility,
+    mut copies: Vec<CopyUse>,
+    escaped_uses: &[CopyUse],
+    post_merge: Option<Box<dyn FnOnce() + Send>>,
+    flights: Arc<super::fault::Flights>,
+    resets: u64,
+) {
+    for esc in escaped_uses
+        .iter()
+        .filter(|u| u.is_written() && u.copied.kind == Kind::Merges)
+    {
+        match copies
+            .iter_mut()
+            .find(|u| Arc::ptr_eq(&u.copied, &esc.copied))
+        {
+            Some(existing) => {
+                existing.reads.union_from(&esc.reads);
+                existing.writes.union_from(&esc.writes);
+            }
+            None => copies.push(esc.clone()),
+        }
+    }
+    if !copies.is_empty() || post_merge.is_some() {
+        visibility.set(move || {
+            if !copies.is_empty() {
+                merge_back(&copies, flights.resets() != resets);
+            }
+            if let Some(hook) = post_merge {
+                hook();
+            }
+        });
+    }
+}
+
+/// Keeps one writeback for this command buffer. Its normal completion and a subsequent
+/// external signal on the queue may both need it, so they use the same operation.
+pub(super) fn terminal_visibility(
+    copies: &[CopyUse],
+    post_merge: Option<Box<dyn FnOnce() + Send>>,
+    flights: Arc<super::fault::Flights>,
+    resets: u64,
+) -> Option<rt::EventSignalVisibility> {
+    let written: Vec<_> = copies
+        .iter()
+        .filter(|u| u.is_written() && u.copied.kind == Kind::Merges)
+        .cloned()
+        .collect();
+    if written.is_empty() && post_merge.is_none() {
+        return None;
+    }
+    let visibility = rt::EventSignalVisibility::default();
+    visibility.set(move || {
+        if !written.is_empty() {
+            merge_back(&written, flights.resets() != resets);
+        }
+        if let Some(hook) = post_merge {
+            hook();
+        }
+    });
+    Some(visibility)
+}
+
+/// Reuses the normal completion's restore policy for read-only copies.
+pub(super) fn restore_read_only(
+    copies: &[CopyUse],
+    flights: Arc<super::fault::Flights>,
+    resets: u64,
+) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
+    let remaining: Vec<_> = copies
+        .iter()
+        .filter(|u| u.copied.kind != Kind::Merges)
+        .cloned()
+        .collect();
+    merging(&remaining, flights, resets)
+}
+
+/// Samples new CPU bytes once an external wait admits the following GPU segment, including one
+/// in a subsequent command buffer. Read-only imports keep their usual commit policy.
+pub(super) fn mirror_visibility(
+    commands: &rt::CommandBuffer,
+    copies: &[CopyUse],
+    writes: Option<rt::EventSignalVisibility>,
+) -> Result<(), rt::Error> {
+    let copies: Vec<_> = copies
+        .iter()
+        .filter(|u| u.copied.kind == Kind::Merges)
+        .cloned()
+        .collect();
+    if !copies.is_empty() || writes.is_some() {
+        let epoch = commands.external_wait_epoch();
+        commands.synchronize_host_mirrors(epoch, move || copy_in(&copies), writes)?;
+    }
+    Ok(())
+}
+
 /// The completed handler, to run first of a command buffer's, that writes back into the pages
 /// of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
 /// the copy, or writes the whole of one of unchanging pages again from them (the module's docs),
@@ -1376,7 +1724,7 @@ pub(super) fn merging(
     copies: &[CopyUse],
     flights: Arc<super::fault::Flights>,
     resets: u64,
-) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
+) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static + use<>> {
     if copies.is_empty() {
         return None;
     }
@@ -1544,6 +1892,7 @@ use base::Base;
 
 /// A copy of pages and its base (the module's docs).
 pub struct Copied {
+    surface_epoch: OnceLock<SurfaceCpuEpoch>,
     /// The pages' first byte.
     home: NonNull<u8>,
     /// The copy's first byte.
@@ -1603,6 +1952,28 @@ impl Drop for Copied {
 }
 
 impl Copied {
+    /// Total 4 KiB chunks in this copy.
+    pub(super) fn total_chunks(&self) -> u32 {
+        u32::try_from(self.len / CHUNK).unwrap_or(u32::MAX)
+    }
+
+    /// Clamped half-open 4 KiB chunk span `[start, end)` covering `[byte_offset, byte_offset + byte_len)`.
+    pub(super) fn chunk_span(&self, byte_offset: u64, byte_len: u64) -> ChunkSpan {
+        if byte_len == 0 {
+            return (0, 0);
+        }
+        let total = self.total_chunks();
+        let start = u32::try_from(byte_offset / (CHUNK as u64))
+            .unwrap_or(total)
+            .min(total);
+        let end = byte_offset
+            .checked_add(byte_len)
+            .and_then(|e| u32::try_from(e.div_ceil(CHUNK as u64)).ok())
+            .unwrap_or(total)
+            .min(total);
+        (start, end.max(start))
+    }
+
     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
     pub(super) fn block(&self) -> Option<&rt::Block> {
         self.block.as_ref()
@@ -1642,10 +2013,15 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes memory of the
         // copy's own (the caller's).
         unsafe {
-            std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
-            copy.as_ptr().add(len).write_bytes(0, cap - len);
+            if ZEROED_HOME.get() {
+                copy.as_ptr().write_bytes(0, cap);
+            } else {
+                std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
+                copy.as_ptr().add(len).write_bytes(0, cap - len);
+            }
         }
         Some(Copied {
+            surface_epoch: OnceLock::new(),
             home,
             copy,
             base: Mutex::new(base),
@@ -1679,6 +2055,38 @@ impl Copied {
             Kind::Unchanging { .. } => return (0, 0),
         }
         let mut base = self.base.lock();
+        if let Some(epoch) = self.surface_epoch.get() {
+            let ranges: Vec<_> = chunks.collect();
+            let end = epoch.pixel_end_chunk as usize;
+            if !ranges.is_empty() && ranges.iter().all(|span| span.end <= end) {
+                let generation = epoch.load_gen();
+                if generation != epoch.synced_gen.load(Ordering::Relaxed) {
+                    let result = self.copy_in_locked(&mut base, std::iter::once(0..end), writes);
+                    epoch.synced_gen.store(generation, Ordering::Release);
+                    return result;
+                }
+                // Even a clean surface needs a base before a first GPU write.
+                if writes.is_none()
+                    || ranges
+                        .iter()
+                        .cloned()
+                        .flatten()
+                        .all(|chunk| base.is_given(chunk))
+                {
+                    return (0, 0);
+                }
+            }
+            return self.copy_in_locked(&mut base, ranges.into_iter(), writes);
+        }
+        self.copy_in_locked(&mut base, chunks, writes)
+    }
+
+    fn copy_in_locked(
+        &self,
+        base: &mut Base,
+        chunks: impl Iterator<Item = Range<usize>>,
+        writes: Option<&Ranges>,
+    ) -> (u64, u64) {
         let none = Ranges::EMPTY;
         let mut writes = writes.map(|set| set.chunks(&none, self.len).peekable());
         let (mut now, mut agreed) = ([0_u64; WORDS], [0_u64; WORDS]);
@@ -1686,30 +2094,52 @@ impl Copied {
         for chunk in chunks.flatten() {
             scanned += CHUNK.to_u64();
             let at = chunk * CHUNK;
-            // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
-            let given = base.is_given(chunk);
-            let was: &mut [u64; WORDS] = match base.of(chunk) {
+            let saved = base.of(chunk);
+            let give = saved.is_none() && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
+            // SAFETY: both mappings cover every chunk of the pages until the copy goes.
+            let (home, copy) = unsafe { (self.home.as_ptr().add(at), self.copy.as_ptr().add(at)) };
+            // Before the first GPU write, the copy itself holds the agreed bytes. That
+            // first write must take a base even when the bytes still agree.
+            if !give {
+                let prior = saved
+                    .as_deref()
+                    .map_or(copy.cast_const(), |words| words.as_ptr().cast());
+                // SAFETY: prior names a full chunk of the base or of the mapped copy.
+                if unsafe { same_chunk(home, prior) } {
+                    continue;
+                }
+            }
+            // SAFETY: the comparison does not freeze the mappings. Merge only snapshots.
+            unsafe { read_chunk(home, &mut now) };
+            let was = match saved {
                 Some(was) => was,
                 None => {
-                    // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
-                    unsafe { read_chunk(self.copy.as_ptr().add(at), &mut agreed) };
+                    // SAFETY: the same chunk of the mapped copy as above.
+                    unsafe { read_chunk(copy, &mut agreed) };
                     &mut agreed
                 }
             };
-            if now != *was {
-                for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+            // A single modified byte need not send every word of the page through
+            // the byte-wise merge. Compare the private snapshots in 64-byte groups.
+            const GROUP: usize = 8;
+            const { assert!(WORDS.is_multiple_of(GROUP)) };
+            let new = now.as_chunks::<GROUP>().0;
+            let old = was.as_chunks_mut::<GROUP>().0;
+            for (group, (src, dst)) in new.iter().zip(old).enumerate() {
+                if src == dst {
+                    continue;
+                }
+                for (i, (word, was)) in src.iter().zip(dst).enumerate() {
                     if word != was {
-                        // SAFETY: the word lies in the copy's first bytes, the length of the
-                        // pages, 8-aligned as the copy is.
-                        let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
-                        // SAFETY: as above.
+                        // SAFETY: the group and word indices lie in this mapped chunk.
+                        let to = unsafe { copy.add(8 * (group * GROUP + i)) };
+                        // SAFETY: the word is writable for its eight bytes.
                         written += unsafe { store(to, *word, *was, None) };
                         *was = *word;
                     }
                 }
             }
-            if !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk)) {
+            if give {
                 #[cfg(test)]
                 BEFORE_GIVE.with_borrow_mut(|hook| {
                     if let Some(hook) = hook {
@@ -1778,32 +2208,79 @@ impl Copied {
     /// left as it is ("The base").
     fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
         let mut base = self.base.lock();
+        let cpu_clean_limit = self.surface_epoch.get().and_then(|epoch| {
+            let cur_gen = epoch.load_gen();
+            let synced = epoch.synced_gen.load(Ordering::Relaxed);
+            (cur_gen == synced).then_some(epoch.pixel_full_chunks as usize)
+        });
         let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
         let mut written = 0;
         let mut scanned = 0;
+        let mut min_off = usize::MAX;
+        let mut max_end = 0;
         for chunk in chunks.flatten() {
             let Some(was) = base.of(chunk) else {
                 continue;
             };
             scanned += CHUNK.to_u64();
             let at = chunk * CHUNK;
-            // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
-            unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
-            if gpu == *was {
+            // SAFETY: `chunk < chunks.len()`, so `at + CHUNK <= self.len`.
+            if !unsafe { snapshot_changed(self.copy.as_ptr().add(at), was, &mut gpu) } {
                 continue;
             }
-            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+            min_off = min_off.min(at);
+            max_end = max_end.max(at + CHUNK);
+            if cpu_clean_limit.is_some_and(|limit| chunk < limit) {
+                for (&g, &w) in gpu.iter().zip(was.iter()) {
+                    written += nonzero_bytes(g ^ w);
+                }
+                // SAFETY: no CPU write occurred on this IOSurface since `base` last synced,
+                // so `home` still equals `*was`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        gpu.as_ptr().cast::<u8>(),
+                        self.home.as_ptr().add(at),
+                        CHUNK,
+                    );
+                }
+                *was = gpu;
+                continue;
+            }
+            // SAFETY: `at + CHUNK <= self.len` lies in `self.home`.
             unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
+            if cpu == *was {
+                for (&g, &w) in gpu.iter().zip(was.iter()) {
+                    written += nonzero_bytes(g ^ w);
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        gpu.as_ptr().cast::<u8>(),
+                        self.home.as_ptr().add(at),
+                        CHUNK,
+                    );
+                }
+                *was = gpu;
+                continue;
+            }
             let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
             for (i, ((gpu, cpu), was)) in words.enumerate() {
                 if gpu != was {
-                    // SAFETY: the word lies in the pages, 8-aligned as they are.
                     let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
-                    // SAFETY: as above.
-                    written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+                    if cpu == was {
+                        unsafe { to.cast::<u64>().write_unaligned(*gpu) };
+                        written += nonzero_bytes(*gpu ^ *was);
+                    } else {
+                        written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+                    }
                     *was = *gpu;
                 }
             }
+        }
+        drop(base);
+        if written > 0
+            && let Some(observer) = MERGE_OBSERVER.get()
+        {
+            observer(self.home.as_ptr().addr() + min_off, max_end - min_off);
         }
         (written, scanned)
     }
@@ -1823,6 +2300,36 @@ impl Copied {
         unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
         self.len.to_u64()
     }
+}
+
+/// # Safety
+///
+/// Both locations must be readable for `CHUNK` bytes. Neither needs alignment.
+#[inline]
+unsafe fn same_chunk(a: *const u8, b: *const u8) -> bool {
+    unsafe extern "C" {
+        fn memcmp(a: *const std::ffi::c_void, b: *const std::ffi::c_void, n: usize) -> i32;
+    }
+    // SAFETY: the caller supplies two readable chunks.
+    unsafe { memcmp(a.cast(), b.cast(), CHUNK) == 0 }
+}
+
+/// Skip the scratch-buffer write for an unchanged page. Use raw pointers for the
+/// mapping, which is shared with the guest. Only the private snapshot may be used
+/// for the merge: the comparison does not freeze the source.
+///
+/// # Safety
+///
+/// `from` is `CHUNK` readable bytes disjoint from `into`.
+#[inline]
+unsafe fn snapshot_changed(from: *const u8, base: &[u64; WORDS], into: &mut [u64; WORDS]) -> bool {
+    // SAFETY: both regions are readable for a full chunk.
+    if unsafe { same_chunk(from, base.as_ptr().cast()) } {
+        return false;
+    }
+    // SAFETY: the caller guarantees a readable source distinct from the snapshot.
+    unsafe { read_chunk(from, into) };
+    true
 }
 
 /// The bytes of its copy a texture over a buffer lies over, as the buffer's offset in the copy's
@@ -1875,20 +2382,35 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Counts the non-zero bytes in `x` without per-byte branching.
+#[inline(always)]
+fn nonzero_bytes(x: u64) -> u64 {
+    let low = (x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+    u64::from(((low | x) & 0x8080_8080_8080_8080).count_ones())
+}
+
 /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
 /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
 /// byte by byte. The bytes written.
 ///
 /// # Safety
 ///
-/// `to` is 8 writable bytes, 8-aligned.
+/// `to` points to 8 writable bytes. The home mapping need not be aligned.
 unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
     let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
     let o = other.map(u64::to_ne_bytes);
     let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
-    if (0..8).all(&writes) {
+    let all = if other.is_none() {
+        let diff = new ^ was;
+        // The first zero byte borrows and sets its high bit. Later borrows
+        // can mark extra bytes, so use this only to check for any zero.
+        diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080 == 0
+    } else {
+        (0..8).all(&writes)
+    };
+    if all {
         // SAFETY: the caller's.
-        unsafe { to.cast::<u64>().write(new) };
+        unsafe { to.cast::<u64>().write_unaligned(new) };
         return 8;
     }
     let mut written = 0;
@@ -1903,6 +2425,177 @@ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_merge_accepts_an_unaligned_home() {
+        let mut pages = chunks(2);
+        // SAFETY: a full chunk fits after the first byte. The pages outlive the copy.
+        let home = unsafe { NonNull::from(pages.as_mut()).cast::<u8>().add(1) };
+        let initial: [u8; CHUNK] = std::array::from_fn(|i| i.to_le_bytes()[0]);
+        // SAFETY: home is writable and disjoint from the initial bytes.
+        unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr(), home.as_ptr(), CHUNK) };
+        // SAFETY: the test owns both chunks until after the copy goes.
+        let copied = unsafe { copy_of(home, CHUNK, Kind::Merges) }.expect("a copy");
+        assert_eq!(bytes(copied.copy, CHUNK), initial);
+        let read = || copied.copy_in(std::iter::once(0..1));
+        assert_eq!(read(), (0, CHUNK.to_u64()));
+        // SAFETY: the last byte of the unaligned page is writable and no GPU work is pending.
+        unsafe { home.as_ptr().add(CHUNK - 1).write(0) };
+        assert_eq!(read(), (1, CHUNK.to_u64()));
+        assert_eq!(bytes(copied.copy, CHUNK)[CHUNK - 1], 0);
+        assert_eq!(copied.base_bytes(), 0);
+        // SAFETY: restore the same byte before the first write takes its base.
+        unsafe { home.as_ptr().add(CHUNK - 1).write(initial[CHUNK - 1]) };
+        assert_eq!(read(), (1, CHUNK.to_u64()));
+        copied.copy_in_use(std::iter::once(0..1), Some(&Ranges::All));
+        let mut held = copied.base.lock();
+        let base = held.of(0).unwrap();
+        assert_eq!(base.len(), WORDS);
+        for (word, bytes) in base.iter().zip(initial.as_chunks::<8>().0) {
+            assert_eq!(word.to_ne_bytes(), *bytes);
+        }
+        drop(held);
+
+        // Force the per-word and per-byte merge paths on the same unaligned page.
+        // SAFETY: both mappings have a full chunk and are accessed through byte pointers.
+        unsafe {
+            home.as_ptr().write(0xff);
+            copied.copy.as_ptr().write_bytes(0xee, 16);
+        }
+        assert_eq!(copied.merge_back(std::iter::once(0..1)).0, 15);
+        let back = bytes(home, CHUNK);
+        assert_eq!(back[0], 0xff);
+        assert_eq!(&back[1..16], &[0xee; 15]);
+        assert_eq!(&back[16..], &initial[16..]);
+    }
+
+    #[test]
+    fn opaque_pixel_merges_preserve_cpu_conflicts_and_exact_byte_counts() {
+        let mut pages = chunks(2);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("the pages");
+        let len = 2 * CHUNK;
+        for px in pages.iter_mut() {
+            *px = 0xff10_2030_ff10_2030;
+        }
+        // SAFETY: the pages live until the test's end, past the copy.
+        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
+        copied.copy_in_use(std::iter::once(0..2), Some(&Ranges::All));
+        // Chunk 0: pure GPU opaque BGRA write (alpha 0xff unchanged, 6 RGB bytes/u64 changed).
+        // Chunk 1: GPU writes two words, CPU concurrently modifies one byte in word 1.
+        // SAFETY: inside the 8-aligned copy and pages.
+        unsafe {
+            let gpu_words =
+                std::slice::from_raw_parts_mut(copied.copy.as_ptr().cast::<u64>(), 2 * WORDS);
+            for w in &mut gpu_words[..WORDS] {
+                *w = 0xffaa_bbcc_ffdd_ee99;
+            }
+            gpu_words[WORDS] = 0xffaa_bbcc_ffdd_ee99;
+            gpu_words[WORDS + 1] = 0xff44_5566_ff77_8899;
+            home.as_ptr().add(CHUNK + 8).write(0xfe);
+        }
+        assert_eq!(
+            copied.merge_back(std::iter::once(0..2)).0,
+            (WORDS as u64) * 6 + 6 + 5
+        );
+        let back = bytes(home, len);
+        assert_eq!(back[CHUNK + 8], 0xfe, "CPU conflict byte preserved");
+        assert_eq!(
+            u64::from_ne_bytes(back[0..8].try_into().unwrap()),
+            0xffaa_bbcc_ffdd_ee99
+        );
+        assert_eq!(
+            u64::from_ne_bytes(back[CHUNK..CHUNK + 8].try_into().unwrap()),
+            0xffaa_bbcc_ffdd_ee99
+        );
+    }
+
+    #[test]
+    fn sub_range_sync_only_touches_bound_chunks_and_heap_live_leases() {
+        let mut pages = chunks(4);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("the pages");
+        let len = 4 * CHUNK;
+        let copied = Arc::new(
+            importing_zeroed_home(|| unsafe { copy_of(home, len, Kind::Merges) })
+                .expect("a zeroed copy"),
+        );
+        copied.copy_in_use(std::iter::once(2..3), Some(&Ranges::All));
+        // Dirty chunk 0 and chunk 2 on CPU and GPU, but only bind chunk 2!
+        unsafe {
+            home.as_ptr().add(16).write_bytes(0xaa, 8);
+            home.as_ptr().add(2 * CHUNK + 24).write_bytes(0xbb, 8);
+            copied.copy.as_ptr().add(32).write_bytes(0xcc, 8);
+            copied
+                .copy
+                .as_ptr()
+                .add(2 * CHUNK + 40)
+                .write_bytes(0xdd, 8);
+        }
+        let live = HeapLiveChunks::new(&copied, 0, len as u64);
+        assert!(live.live_ranges().is_empty());
+        let lease = live.acquire(0, (2 * CHUNK + 256) as u64, 512).unwrap();
+        let ranges = live.live_ranges();
+        assert_eq!(ranges.as_slice(), &[(2, 3)]);
+
+        let (in_w, in_scanned) = copied.copy_in_use(
+            ranges.iter().map(|&(a, b)| a as usize..b as usize),
+            Some(&Ranges::All),
+        );
+        assert_eq!((in_w, in_scanned), (8, CHUNK as u64));
+        assert_eq!(bytes(copied.copy, 24)[16..24], [0; 8], "chunk 0 skipped");
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(2 * CHUNK) }, 32)[24..32],
+            [0xbb; 8]
+        );
+
+        let back = copied.merge_back(std::iter::once(2..3));
+        assert_eq!(back, (8, CHUNK as u64));
+        assert_eq!(bytes(home, 40)[32..40], [0; 8], "chunk 0 not merged");
+        assert_eq!(bytes(unsafe { home.add(2 * CHUNK) }, 48)[40..48], [0xdd; 8]);
+        drop(lease);
+        assert!(live.live_ranges().is_empty());
+    }
+
+    #[test]
+    fn surface_cpu_epoch_skips_clean_copy_in_and_refreshes_on_token_change() {
+        let mut pages = chunks(3);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("the pages");
+        let len = 3 * CHUNK;
+        let copied = Arc::new(
+            importing_zeroed_home(|| unsafe { copy_of(home, len, Kind::Merges) })
+                .expect("a zeroed surface copy"),
+        );
+        //Chunks 0..2 are pixel data; chunk 2 holds the 32-byte RgfxSurfaceHeader at +0.
+        let header_off = 2 * CHUNK;
+        let base_ptr = unsafe { home.as_ptr().add(header_off) };
+        let seed_ptr = NonNull::new(unsafe { base_ptr.add(8).cast::<AtomicU32>() }).unwrap();
+        let cpu_gen_ptr = NonNull::new(unsafe { base_ptr.add(16).cast::<AtomicU64>() }).unwrap();
+        let _ = copied.surface_epoch.set(SurfaceCpuEpoch {
+            seed_ptr,
+            cpu_gen_ptr,
+            pixel_full_chunks: 2,
+            pixel_end_chunk: 2,
+            synced_gen: AtomicU64::new(0),
+        });
+        let read_pixels = || copied.copy_in(std::iter::once(0..2));
+
+        // While cpuGen == 0 && seed == 0, copy_in is an O(1) no-op (0 scanned bytes).
+        unsafe { home.as_ptr().add(64).write_bytes(0x77, 8) };
+        assert_eq!(read_pixels(), (0, 0));
+
+        // Bumping cpuGen (as macho_surface_copy_cpu / sync_display_cpu does) syncs pixels.
+        unsafe { cpu_gen_ptr.as_ref().store(1, Ordering::Release) };
+        assert_eq!(read_pixels(), (8, 2 * CHUNK as u64));
+        assert_eq!(bytes(copied.copy, 72)[64..72], [0x77; 8]);
+        assert_eq!(read_pixels(), (0, 0));
+
+        // Bumping seed (as userspace setSynced / replaceRegion: does) also syncs pixels.
+        unsafe {
+            home.as_ptr().add(64).write_bytes(0x99, 8);
+            seed_ptr.as_ref().store(2, Ordering::Release);
+        }
+        assert_eq!(read_pixels(), (8, 2 * CHUNK as u64));
+        assert_eq!(bytes(copied.copy, 72)[64..72], [0x99; 8]);
+        assert_eq!(read_pixels(), (0, 0));
+    }
 
     /// `n` chunks of the process's own memory, 8-aligned.
     fn chunks(n: usize) -> Box<[u64]> {
@@ -2610,6 +3303,25 @@ mod tests {
         let mut kept = new.to_ne_bytes();
         kept[3] = 0x09;
         assert_eq!(word[0], u64::from_ne_bytes(kept));
+        // Unchanged bytes must keep the GPU's value, including next to a
+        // byte where subtracting one would propagate a borrow.
+        for mask in 0_u32..256 {
+            let changes = std::array::from_fn(|i| {
+                if mask & (1 << i) == 0 {
+                    0
+                } else {
+                    [1, 128, 255][i % 3]
+                }
+            });
+            word[0] = 0x4242_4242_4242_4242;
+            // SAFETY: as above.
+            let count = unsafe { store(to, u64::from_ne_bytes(changes), 0, None) };
+            assert_eq!(count, u64::from(mask.count_ones()));
+            assert_eq!(
+                word[0].to_ne_bytes(),
+                changes.map(|x| if x == 0 { 0x42 } else { x })
+            );
+        }
     }
 
     /// A length of no whole number of chunks takes no copy, and nor does one past the memory.
@@ -3065,7 +3777,7 @@ mod tests {
         escapes.add(&c2_any);
         let used = Used::default();
         used.add_ranges(&c1, true, 0, std::iter::once(0..64));
-        assert_eq!(used.escaped(&escapes, false).len(), 2);
+        assert_eq!(used.escaped(&escapes, false).0.len(), 2);
         let uses = used.take();
         let u1 = uses
             .iter()

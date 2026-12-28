@@ -935,6 +935,15 @@ struct OverTotals {
 /// The kinds' totals.
 static OVERS: Mutex<BTreeMap<OverKind, Arc<OverTotals>>> = Mutex::new(BTreeMap::new());
 
+/// How many live [`Over`] textures exist across the process.
+static OVER_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// How many live textures lie over an imported block ([`Over`]).
+#[inline]
+pub fn live_count() -> u64 {
+    OVER_LIVE.load(Relaxed)
+}
+
 impl Over {
     /// What rt copies of a texture of `shape` over `buffer` from `offset`, rows `bytes_per_row`
     /// apart: `None` where the buffer's block was not imported. rt copies one whether or not it
@@ -954,6 +963,7 @@ impl Over {
         totals.made.fetch_add(1, Relaxed);
         let rows = bytes_per_row.saturating_mul(u64::from(shape.height));
         let len = rows.min(buffer.length().saturating_sub(offset));
+        OVER_LIVE.fetch_add(1, Relaxed);
         Some(Over { len, totals })
     }
 
@@ -979,6 +989,12 @@ impl Over {
                 code.count();
             }
         }
+    }
+}
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        OVER_LIVE.fetch_sub(1, Relaxed);
     }
 }
 
@@ -1047,27 +1063,43 @@ type Used = (Arc<Made>, Use);
 
 /// A command buffer's uses of textures over an imported block, until its commit
 /// ([`Uses::submitted`]).
-#[derive(Clone, Default)]
-pub struct Uses(Arc<Mutex<Vec<Used>>>);
+#[derive(Default)]
+pub struct Uses {
+    used: Mutex<Vec<Used>>,
+    active: AtomicBool,
+}
 
 impl Uses {
     /// The command buffer uses `texture` as `how` says: kept where it lies over an imported
     /// block.
+    #[inline]
     pub fn add(&self, texture: &RtObj<RtTexture>, how: Use) {
-        self.add_made(texture.made(), how);
+        if live_count() != 0 {
+            self.add_made(texture.made(), how);
+        }
     }
 
     /// [`Uses::add`] of the texture `made` is.
+    #[inline]
     pub fn add_made(&self, made: &Arc<Made>, how: Use) {
         if made.over.is_some() {
-            self.0.lock().push((Arc::clone(made), how));
+            self.active.store(true, Relaxed);
+            self.used.lock().push((Arc::clone(made), how));
         }
     }
 
     /// The command buffer is committed: each texture it used over an imported block is counted
     /// once, with how it was used ([`Over::submitted`]).
+    #[inline]
     pub fn submitted(&self) {
-        let uses = std::mem::take(&mut *self.0.lock());
+        if !self.active.swap(false, Relaxed) {
+            return;
+        }
+        self.submitted_slow();
+    }
+
+    fn submitted_slow(&self) {
+        let uses = std::mem::take(&mut *self.used.lock());
         if uses.is_empty() {
             return;
         }
@@ -1749,58 +1781,6 @@ pub fn sampler(d: &rt::SamplerDescriptor) {
         let at = usize::try_from(d.border_color.as_raw()).map_or(3, |raw| raw.min(3));
         samplers.1[at] += 1;
     }
-}
-
-// ----- Exported block makes.
-
-/// rt's exported block makes (the module's docs): their count, those over 5 ms, and the longest's
-/// nanoseconds and bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ExportMakes {
-    count: u64,
-    over_5_ms: u64,
-    longest_nanos: u64,
-    longest_bytes: u64,
-}
-
-impl ExportMakes {
-    /// Adds a make of `bytes` that took `nanos`.
-    fn add(&mut self, nanos: u64, bytes: u64) {
-        self.count += 1;
-        if nanos > 5_000_000 {
-            self.over_5_ms += 1;
-        }
-        if nanos > self.longest_nanos {
-            self.longest_nanos = nanos;
-            self.longest_bytes = bytes;
-        }
-    }
-}
-
-/// The process's exported block makes.
-static EXPORT_MAKES: Mutex<ExportMakes> = Mutex::new(ExportMakes {
-    count: 0,
-    over_5_ms: 0,
-    longest_nanos: 0,
-    longest_bytes: 0,
-});
-
-/// Counts one of rt's `Device::new_exported_block` calls, of `bytes`, which took `nanos` (the
-/// module's docs).
-pub(super) fn exported_block_made(nanos: u64, bytes: u64) {
-    EXPORT_MAKES.lock().add(nanos, bytes);
-}
-
-/// The exported block makes' line.
-fn export_makes_line(e: &ExportMakes) -> String {
-    format!(
-        "reims-vgpu: rt-diag exported-block makes: {} calls, {} over 5 ms, longest {:.3} ms of {} \
-         bytes (an allocation of its own)",
-        e.count,
-        e.over_5_ms,
-        e.longest_nanos as f64 / 1e6,
-        e.longest_bytes
-    )
 }
 
 /// The command queues' doorbell routes ([`queue_routed`]).
@@ -2866,7 +2846,6 @@ pub fn write() {
         );
         let _ = writeln!(out, "{}", own_reused_line());
     }
-    let _ = writeln!(out, "{}", export_makes_line(&EXPORT_MAKES.lock()));
     let handlers = super::handler_times::line();
     let _ = writeln!(out, "reims-vgpu: rt-diag {handlers}");
     for (kind, t) in OVERS.lock().iter() {
@@ -2890,8 +2869,6 @@ pub fn write() {
             "reims-vgpu: rt-diag presenters: contexts {presenters:?}"
         );
     }
-    #[cfg(windows)]
-    super::d3d11_surface::write_import_answers(&mut out);
     if !out.is_empty() {
         say(&out);
     }
@@ -3847,30 +3824,6 @@ mod tests {
         assert_eq!(now - made, 3);
         let added: Vec<u64> = by.iter().zip(borders).map(|(n, was)| n - was).collect();
         assert_eq!(added, [0, 1, 1, 0]);
-    }
-
-    /// The exported block makes keep the longest call's bytes and count those over 5 ms; the
-    /// line says each.
-    #[test]
-    fn exported_block_makes_keep_the_longest_calls_bytes() {
-        let mut e = ExportMakes::default();
-        e.add(2_000_000, 1 << 20);
-        e.add(30_400_000, 12 << 20);
-        e.add(6_000_000, 4 << 20);
-        assert_eq!(
-            e,
-            ExportMakes {
-                count: 3,
-                over_5_ms: 2,
-                longest_nanos: 30_400_000,
-                longest_bytes: 12 << 20
-            }
-        );
-        assert_eq!(
-            export_makes_line(&e),
-            "reims-vgpu: rt-diag exported-block makes: 3 calls, 2 over 5 ms, longest 30.400 ms \
-             of 12582912 bytes (an allocation of its own)"
-        );
     }
 
     /// rt's timed take parts' line names each part with its longest call's bytes, and `made`

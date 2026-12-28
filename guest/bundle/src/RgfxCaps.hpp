@@ -334,19 +334,13 @@ public:
 	/// host, which wrote it as zero, and with no caps. Nothing in the bundle reads it: the Metal
 	/// name is the same for every type (rgfxMetalNameOf).
 	bool hostIntegrated() const { return m_valid && m_info.integrated != 0; }
-	/// Takes the kext's answer to the features call (kRgfxAccelMethodFeatures): `kr` its return,
-	/// 0 for success, and the `count` words it gave: the device's feature word, the kext's own and
-	/// the kext's selector map. True where it gave all three and the map is this bundle's
-	/// (kRgfxSelectorMap); else both words are 0, and the bundle has no device: a kext of another
-	/// map numbers its calls otherwise, and one of the map before it answers kIOReturnUnsupported
-	/// here, its features call having had another number (RgfxUserClientABI.hpp).
-	bool takeFeatures(int kr, uint32_t count, const uint64_t words[3]);
-	/// The RGFX_FEATURE_* bits this process works by: bits 0 to 2 as the host offers them, and
-	/// from bit 3 the ones the kext took for its bundle (takeFeatures); 0 before takeFeatures.
+	/// Sets the active direct-ABI feature mask (`RGFX_FEATURE_*`).
+	void setDirectFeatures(uint64_t features)
+	{
+		m_features = features;
+		m_kextFeatures = 0;
+	}
 	uint64_t features() const { return m_features; }
-	/// The kext's own features (kRgfxKextFeature*, the kext's RgfxUserClientABI.hpp): the user-client calls
-	/// and flags it carries out beyond the first kext with the features call; 0 before
-	/// takeFeatures.
 	uint64_t kextFeatures() const { return m_kextFeatures; }
 	/// `gpuCoreCount`, or 0 when the host does not answer it.
 	uint64_t gpuCoreCount() const { return m_info.gpu_core_count; }

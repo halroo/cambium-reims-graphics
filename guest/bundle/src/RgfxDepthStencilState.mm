@@ -66,7 +66,9 @@ bool faceReadsStencil(MTLStencilDescriptor *s)
 	RgfxStencilDescriptor back = RgfxStencilOf(descriptor.backFaceStencil);
 	RgfxCreated created = serializer->createDepthStencil(
 	    static_cast<uint32_t>(descriptor.depthCompareFunction),
-	    descriptor.depthWriteEnabled ? true : false, front, back);
+	    descriptor.depthWriteEnabled ? true : false,
+	    descriptor.frontFaceStencil != nil ? &front : nullptr,
+	    descriptor.backFaceStencil != nil ? &back : nullptr);
 	if (serializer->refused(created))
 		return nil; // the device never got it
 	RgfxDepthStencilState *state = [[RgfxDepthStencilState alloc] initWithObjId:created.obj_id

@@ -73,10 +73,9 @@ void reportWaits(uint64_t now)
 }
 } // namespace
 
-void RgfxInFlightEnd(__unsafe_unretained RgfxResource *r)
+void RgfxInFlightEnd(std::atomic<uint32_t> &count)
 {
-	if (__atomic_sub_fetch(r->_rgfxInFlightAt, 1u, __ATOMIC_SEQ_CST) == 0 &&
-	    g_landedWaiters.load(std::memory_order_seq_cst) != 0) {
+	if (count.fetch_sub(1) == 1 && g_landedWaiters.load(std::memory_order_seq_cst) != 0) {
 		std::lock_guard<std::mutex> hold(g_landedLock);
 		g_landedWake.notify_all();
 	}
@@ -91,7 +90,7 @@ void RgfxResourceWaitsStop(void)
 
 BOOL RgfxResourceIsComplete(__unsafe_unretained RgfxResource *r)
 {
-	if (__atomic_load_n(r->_rgfxInFlightAt, __ATOMIC_SEQ_CST) == 0)
+	if (r->_rgfxInFlightAt->idle())
 		return YES;
 	g_notComplete.fetch_add(1, std::memory_order_relaxed);
 	reportWaits(nowNs());
@@ -101,15 +100,15 @@ BOOL RgfxResourceIsComplete(__unsafe_unretained RgfxResource *r)
 void RgfxResourceWaitUntilComplete(__unsafe_unretained RgfxResource *r)
 {
 	g_waitCalls.fetch_add(1, std::memory_order_relaxed);
-	const uint32_t *count = r->_rgfxInFlightAt;
-	if (__atomic_load_n(count, __ATOMIC_SEQ_CST) == 0 || g_waitsStopped.load())
+	const RgfxFlightSlot *slot = r->_rgfxInFlightAt;
+	if (slot->idle() || g_waitsStopped.load())
 		return;
 	const uint64_t start = nowNs();
 	g_landedWaiters.fetch_add(1, std::memory_order_seq_cst);
 	{
 		std::unique_lock<std::mutex> hold(g_landedLock);
 		// Woken where any count reaches 0, so the count is read again each time.
-		while (__atomic_load_n(count, __ATOMIC_SEQ_CST) != 0 && !g_waitsStopped.load())
+		while (!slot->idle() && !g_waitsStopped.load())
 			g_landedWake.wait_for(hold, std::chrono::seconds(1));
 	}
 	g_landedWaiters.fetch_sub(1, std::memory_order_seq_cst);
@@ -250,22 +249,28 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	if (serializer == nullptr) {
 		if (after)
 			after(); // no host object to wait for
-		[rangeHeap rgfxGiveRangeAt:rangeOffset size:rangeSize];
+		if (rangeHeap != nil)
+			[rangeHeap rgfxGiveRangeAt:rangeOffset size:rangeSize];
 		return;
 	}
-	// Once the destroy is on the ring, which may be later where the kext refuses it now
-	// (RgfxSerializer::destroy): the host holds the object until then. And once the host has
-	// completed the command buffers committed before now (RgfxRetireGate), which may still run
-	// with the object: a new object given its id, address or bytes before then would take them
-	// from it on the host.
-	serializer->destroy(
-	    _objId,
-	    [after = std::move(after), rangeHeap, rangeOffset, rangeSize] {
-		    if (after)
-			    after();
-		    [rangeHeap rgfxGiveRangeAt:rangeOffset size:rangeSize];
-	    },
-	    [self rgfxDestroysAtOnce]);
+	if (!after && rangeHeap == nil) {
+		serializer->destroy(_objId, {}, [self rgfxDestroysAtOnce]);
+		return;
+	}
+	std::function<void()> giveBack;
+	if (rangeHeap == nil) {
+		giveBack = std::move(after);
+	} else if (!after) {
+		giveBack = [rangeHeap, rangeOffset, rangeSize] {
+			[rangeHeap rgfxGiveRangeAt:rangeOffset size:rangeSize];
+		};
+	} else {
+		giveBack = [after = std::move(after), rangeHeap, rangeOffset, rangeSize] {
+			after();
+			[rangeHeap rgfxGiveRangeAt:rangeOffset size:rangeSize];
+		};
+	}
+	serializer->destroy(_objId, std::move(giveBack), [self rgfxDestroysAtOnce]);
 }
 
 - (BOOL)rgfxDestroysAtOnce

@@ -26,8 +26,6 @@
 #import "RgfxMetalError.h"
 #import "RgfxUnsupported.h"
 
-#include "RgfxKnownPipelines.hpp"
-#include "RgfxReplyReader.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
 
@@ -399,72 +397,33 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	return nil;
 }
 
-// Defined in the main implementation; declared here so the lambda in
-// rgfxRegisterWithReplyReader: sees its signature.
 @interface RgfxComputePipelineState ()
-- (void)rgfxFillReflection:(const RgfxPipelineReflection *)r;
-// A create posted without waiting takes `known`, the equal create's reflection, at once, and
-// later its own answer.
-- (void)rgfxTakeKnown:(const RgfxPipelineReflection &)known;
-- (void)rgfxTakeAnswer:(const RgfxPipelineReflection *)r;
-// Keeps what the descriptor asked that the pipeline answers (rgfx*Desc ivars).
 - (void)rgfxTakeDescriptor:(MTLComputePipelineDescriptor *)descriptor flags:(uint32_t)flags;
 @end
 
 @implementation RgfxComputePipelineState {
 	uint64_t _seqno;
-	// What the create asked that the pipeline answers: its RGFX_COMPUTE_PIPELINE_* flags, the
-	// required threadgroup size and the forward-progress use (Metal's defaults for a pipeline
-	// made from a function alone).
 	uint32_t _createFlags;
 	MTLSize _requiredThreadsPerThreadgroup;
 	NSInteger _forwardProgressUsage;
-	// The required size's threads, which maxTotalThreadsPerThreadgroup answers (0: none required).
 	NSUInteger _requiredThreads;
-	// The host's reflection, filled once RGFX_EVT_PIPELINE_REFLECTION for `_seqno`
-	// arrives; until then `_haveReflection` is NO and the getters answer placeholders.
 	RgfxPipelineReflection _reflection;
 	BOOL _haveReflection;
-	std::shared_ptr<const RgfxAirFunction> _air; // its function's arguments; null where unknown
-	// A keyed create's key, and the known pipelines its answer is kept in once accepted, until
-	// it registers; a create posted without waiting has its own answer to wait for.
-	std::shared_ptr<RgfxKnownPipelines> _known;
-	RgfxPipelineKey _key;
-	BOOL _deferred;
-	RgfxPipelineAnswer _answer;
-	NSInteger _textureWriteRoundingMode; // the descriptor's (MTLComputePipelineDescriptorSPI)
-	// functionHandleWithFunction:'s answers, by function (NSNull for nil), under _handlesLock.
+	std::shared_ptr<const RgfxAirFunction> _air;
+	NSInteger _textureWriteRoundingMode;
 	std::mutex _handlesLock;
 	NSMapTable *_handles;
-	// The dynamic libraries its create named, kept with it.
 	NSArray *_libraries;
 }
 
-// The host drops the pipeline as the app lets it go, after any command buffer that names it (each
-// keeps it while it runs).
 - (void)dealloc
 {
 	[self rgfxRetireThen:nullptr];
 }
 
-// A pipeline of the function alone is one of a descriptor of it, every other field Metal's
-// default. Metal's descriptor takes no nil function, so a nil one is refused here.
 + (instancetype)computePipelineStateWithFunction:(id<MTLFunction>)function
                                           device:(id<MTLDevice>)device
                                       serializer:(RgfxSerializer *)serializer
-                                           error:(__autoreleasing NSError **)error
-{
-	return [self computePipelineStateWithFunction:function
-	                                       device:device
-	                                   serializer:serializer
-	                                        known:nullptr
-	                                        error:error];
-}
-
-+ (instancetype)computePipelineStateWithFunction:(id<MTLFunction>)function
-                                          device:(id<MTLDevice>)device
-                                      serializer:(RgfxSerializer *)serializer
-                                           known:(std::shared_ptr<RgfxKnownPipelines>)known
                                            error:(__autoreleasing NSError **)error
 {
 	if (function == nil) {
@@ -481,26 +440,12 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	return [self computePipelineStateWithDescriptor:descriptor
 	                                         device:device
 	                                     serializer:serializer
-	                                          known:std::move(known)
 	                                          error:error];
 }
 
 + (instancetype)computePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                             device:(id<MTLDevice>)device
                                         serializer:(RgfxSerializer *)serializer
-                                             error:(__autoreleasing NSError **)error
-{
-	return [self computePipelineStateWithDescriptor:descriptor
-	                                         device:device
-	                                     serializer:serializer
-	                                          known:nullptr
-	                                          error:error];
-}
-
-+ (instancetype)computePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
-                                            device:(id<MTLDevice>)device
-                                        serializer:(RgfxSerializer *)serializer
-                                             known:(std::shared_ptr<RgfxKnownPipelines>)known
                                              error:(__autoreleasing NSError **)error
 {
 	if (serializer == nullptr) {
@@ -527,7 +472,6 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 		return [self computePipelineStateWithDescriptor:kernelDescriptor
 		                                         device:device
 		                                     serializer:serializer
-		                                          known:std::move(known)
 		                                          error:error];
 	}
 	id<MTLFunction> function = descriptor.computeFunction;
@@ -619,13 +563,12 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	p.libraries = libraries.empty() ? nullptr : libraries.data();
 	p.library_count = static_cast<uint32_t>(libraries.size());
 
-	RgfxPipelinePost post;
-	post.known = known.get();
-	RgfxCreated created = serializer->createComputePipeline(p, &post);
-	if (!created.posted) {
+	RgfxPipelineReflection refl = {};
+	RgfxCreated created = serializer->createComputePipelineDirect(p, &refl);
+	if (!created.posted || refl.status == RGFX_PIPELINE_REFUSED) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorRingFull,
-			                       @"compute pipeline: create did not fit the ring");
+			*error = RgfxMakeError(RgfxMetalErrorRefused,
+			                       @"pipeline: the device refused the pipeline");
 		return nil;
 	}
 	if (error)
@@ -641,29 +584,15 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 		state->_requiredThreads = threads.maxTotalThreads;
 		state->_air = [rf rgfxAirFunction];
 		state->_libraries = [heldLibraries copy];
-		if (post.deferred) {
-			[state rgfxTakeKnown:post.reflection];
-		} else if (post.keyed) {
-			state->_known = known;
-			state->_key = post.key;
-		}
+		state->_reflection = refl;
+		state->_haveReflection = YES;
 	}
 	return state;
 }
 
-- (void)rgfxTakeKnown:(const RgfxPipelineReflection &)known
-{
-	_reflection = known;
-	_reflection.header.seqno = _seqno;
-	_reflection.obj_id = self.rgfxObjId;
-	_reflection.gpu_resource_id = 0; // its own, which gpuResourceID waits for
-	_haveReflection = YES;
-	_deferred = YES;
-}
-
 - (BOOL)rgfxDeferred
 {
-	return _deferred;
+	return NO;
 }
 
 - (std::shared_ptr<const RgfxAirFunction>)rgfxAirFunction
@@ -715,51 +644,6 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	return _seqno;
 }
 
-- (void)rgfxRegisterWithReplyReader:(RgfxReplyReader *)reader
-{
-	if (reader == nullptr) {
-		return;
-	}
-	__weak RgfxComputePipelineState *weakSelf = self;
-	if (_deferred) {
-		// Its own answer: the resource ID gpuResourceID waits for.
-		reader->expectReflection(_seqno, [weakSelf](const RgfxPipelineReflection &r) {
-			RgfxComputePipelineState *strongSelf = weakSelf;
-			if (strongSelf != nil)
-				[strongSelf rgfxTakeAnswer:&r];
-		});
-		return;
-	}
-	// A keyed create's answer is kept once the device accepted it, so equal creates need not wait.
-	std::shared_ptr<RgfxKnownPipelines> known = std::move(_known);
-	const RgfxPipelineKey key = _key;
-	reader->expectReflection(_seqno, [weakSelf, known, key](const RgfxPipelineReflection &r) {
-		if (known)
-			known->learn(key, r);
-		RgfxComputePipelineState *strongSelf = weakSelf;
-		if (strongSelf != nil) {
-			[strongSelf rgfxFillReflection:&r];
-		}
-	});
-}
-
-// A create posted without waiting: its own answer, whose resource ID gpuResourceID answers (as
-// RgfxRenderPipelineState's).
-- (void)rgfxTakeAnswer:(const RgfxPipelineReflection *)r
-{
-	_answer.take(*r);
-	static char site;
-	if (r->status != RGFX_PIPELINE_OK && rgfxLogFirst(&site, r->status))
-		rgfxLogLine(@"RGFX: the device refused compute pipeline %llu, made as an equal one it accepted",
-		            static_cast<unsigned long long>(self.rgfxObjId));
-}
-
-- (void)rgfxFillReflection:(const RgfxPipelineReflection *)r
-{
-	_reflection = *r;
-	_haveReflection = YES;
-}
-
 - (BOOL)rgfxRefused
 {
 	return _haveReflection && _reflection.status == RGFX_PIPELINE_REFUSED;
@@ -799,18 +683,10 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 
 - (MTLResourceID)gpuResourceID
 {
-	if (_deferred) {
-		RgfxSerializer *serializer = [self serializer];
-		const uint64_t seqno = _seqno;
-		return (MTLResourceID){ _answer.resourceId([serializer, seqno] {
-			if (serializer != nullptr)
-				serializer->awaitAnswer(seqno);
-		}) };
-	}
 	if (_haveReflection) {
 		return (MTLResourceID){ _reflection.gpu_resource_id };
 	}
-	return (MTLResourceID){0}; // 0 until the reflection reply carries the real id
+	return (MTLResourceID){0};
 }
 
 // --- what the create asked ----------------------------------------------------------

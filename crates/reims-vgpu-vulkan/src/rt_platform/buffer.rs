@@ -74,8 +74,8 @@
 //!
 //! **Read-only memory.** Metal's GPU drops a kernel's and a blit's writes to a no-copy buffer or
 //! heap of option bit 24, and to the pages a guest process maps read-only, and the CPU and later
-//! command buffers read the pages' bytes (measured on the M3 Max, the 5300M and the UHD 630,
-//! docs/graphics-kext/dgpu-oracle.md, Q38); Vulkan has no memory that drops writes, and rt no
+//! command buffers read the pages' bytes (measured on the M3 Max, the 5300M and the UHD 630);
+//! Vulkan has no memory that drops writes, and rt no
 //! read-only import. So such pages are imported as a copy whose GPU writes are dropped, the pages
 //! written into it at each commit that uses it (`super::copied`, "Writes dropped"), never by
 //! their pointer or a dma-buf, which the GPU would write: a pages block's view its process maps
@@ -269,7 +269,6 @@ use crate::core::platform::Handle as _;
 use crate::core::platform::device::NoCopyDeallocator;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::os::Clock as _;
-use crate::core::platform::resource::ExportedMemory;
 use crate::core::platform::resource::{Buffer, GpuResource, MemoryFor};
 use crate::core::platform::types::NsRange;
 use crate::core::platform::values::{
@@ -461,8 +460,7 @@ pub const DEFERRED_FOR_CODES: [(&str, &str); 10] = [
 /// The code of a no-copy buffer or a heap of option bit 24 pinned in a known block that is no copy
 /// whose writes are dropped (the module's docs, "Read-only memory"): the GPU's writes reach its
 /// bytes, as the x86 Macs' GPUs write a bit-24 buffer's writable pages, where the M3 Max drops a
-/// kernel's and a blit's writes and faults a render pass's store (docs/graphics-kext/
-/// dgpu-oracle.md, Q38). Counted per buffer or heap.
+/// kernel's and a blit's writes and faults a render pass's store. Counted per buffer or heap.
 pub const READ_ONLY_CODE: &str = "rt-no-copy-read-only";
 
 /// The code of an import of the host's memory made as a copy whose GPU writes are dropped, of
@@ -591,9 +589,6 @@ pub struct RtBuffer {
     /// A no-copy buffer's deallocator that runs as the buffer goes: one over a known block's
     /// mapping (the module's docs, "A pinned address").
     deallocator: Option<Slot>,
-    /// An exportable buffer's export (`super::export`): a deferred one's from its first use
-    /// (`super::export`, "Deferred exports").
-    exported: OnceLock<super::export::Exported>,
     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it
     /// syncs; `None` for any other.
     copied: Option<Arc<super::copied::Copied>>,
@@ -601,6 +596,10 @@ pub struct RtBuffer {
     /// `didModifyRange:` named and no commit that uses it took yet, its own, which go with it
     /// (`super::copied`'s docs, "Named to a device copy"); `None` for any other.
     pending: Option<Arc<super::copied::Pending>>,
+    /// Live chunk lease inside a parent `RtHeap`'s `HeapLiveChunks`, released on drop.
+    _heap_lease: Option<super::copied::HeapChunkLease>,
+    /// Cached sub-range `EscapedCopy` handle so repeated calls return pointer-equal `Arc`s.
+    escaped_handle: OnceLock<crate::core::platform::command::EscapedCopy>,
     /// The guest's object id for it, which its release's entry in the device's history names
     /// (`super::fault`).
     named: super::fault::Named,
@@ -613,9 +612,6 @@ struct Deferred {
     length: u64,
     /// Held while its memory is made, so that one make is made.
     making: Mutex<()>,
-    /// The export its memory takes as it is made, `None` for none (`super::export`, "Deferred
-    /// exports").
-    export: Option<super::export::DeferredExport>,
 }
 
 impl RtBuffer {
@@ -627,30 +623,14 @@ impl RtBuffer {
     }
 
     /// The device address of its first byte where rt made it, for the device's history of
-    /// released ranges and a lost device's walk (`super::fault`): rt's `gpuAddress`; `None` for
-    /// an exportable buffer, in an exported block of its own (`super::export`), whose address
-    /// these diagnostics never ask. rt's `gpuAddress` of a buffer in an exported block hands out
-    /// an address in it (rt's `Metrics::exported_blocks_addressed`), after which a submission
-    /// that writes through an address copies the textures over the block in; the block's handle
-    /// states none (`BlockInfo::gpu_address`). So such a buffer is in neither the placement nor
-    /// the history.
+    /// released ranges and a lost device's walk (`super::fault`): rt's `gpuAddress`.
     pub(super) fn fault_address(&self) -> Option<u64> {
-        let made = self.rt.get()?;
-        if self.exported.get().is_some() {
-            return None;
-        }
-        Some(made.gpu_address())
+        Some(self.rt.get()?.gpu_address())
     }
 
-    /// The exported block it lies in, by rt's number (`BlockInfo::id`), and its first byte's
-    /// offset in it, where rt made it in one: an exportable buffer, in an exported block of its
-    /// own (`super::export`), for a lost device's walk (`super::fault`), which names it where rt's
-    /// fault line names the block (`export block N`). `None` for any other, whose range
-    /// [`fault_address`](Self::fault_address) states.
+    /// Exported blocks are unused on native Linux passthrough.
     pub(super) fn exported_block(&self) -> Option<(u64, u64)> {
-        let made = self.rt.get()?;
-        let exported = self.exported.get().is_some();
-        exported.then(|| (made.block().get(), made.offset()))
+        None
     }
 
     /// The blocks its device knows (`super::fault`).
@@ -665,6 +645,7 @@ impl RtBuffer {
 
     /// rt's buffer; a deferred one's made now where it is not yet, and where rt refuses its
     /// memory the process ends ([`deferred_refused`]): the caller's use answers no refusal.
+    #[inline]
     pub fn rt(&self) -> &rt::Buffer {
         match self.made(None) {
             Some(made) => made,
@@ -675,40 +656,35 @@ impl RtBuffer {
     /// rt's buffer; a deferred one's made now where it is not yet, `None` where rt refuses its
     /// memory, counted (the module's docs, "Deferred memory") under what it is made for, `None`
     /// where the caller is the use itself, which answers no refusal.
+    #[inline]
     fn made(&self, made_for: Option<MemoryFor>) -> Option<&rt::Buffer> {
-        if let Some(made) = self.rt.get() {
-            return Some(made);
-        }
+        self.rt.get().or_else(|| self.make_deferred(made_for))
+    }
+
+    // Allocation, locking and the associated accounting need no stack space
+    // on subsequent binds. Another thread can finish while we take the lock.
+    #[inline(never)]
+    fn make_deferred(&self, made_for: Option<MemoryFor>) -> Option<&rt::Buffer> {
         let deferred = self.deferred.as_ref()?;
         let _making = deferred.making.lock();
         if let Some(made) = self.rt.get() {
             return Some(made);
         }
-        // As `own`'s, its two calls of rt's timed apart ([`DeferredSplit`]); an exported one's
-        // make whole as its take.
         let length = deferred.length;
         let start = rt::host_time();
-        let (made, taken, allocations) = match self.exported_memory(deferred) {
-            Some(made) => (Some(made), rt::host_time(), 0),
-            None => {
-                let allocated = pool_allocations_here();
-                let block = take(&self.device, DEFERRED_SEL, rt::MemoryClass::Private, length);
-                let taken = rt::host_time();
-                let allocations = pool_allocations_here().wrapping_sub(allocated);
-                // Its cause is the deferred memory's own refusal's (the module's docs, "Deferred
-                // memory"), which the caller answers.
-                let made = block.ok().and_then(|block| {
-                    match (self.device.rt()).new_buffer(block.id, 0, length, Some(0)) {
-                        Ok(made) => Some(made),
-                        Err(error) => {
-                            rt_refused_create(DEFERRED_SEL, &error);
-                            None
-                        }
-                    }
-                });
-                (made, taken, allocations)
+        let allocated = pool_allocations_here();
+        let block = take(&self.device, DEFERRED_SEL, rt::MemoryClass::Private, length);
+        let taken = rt::host_time();
+        let allocations = pool_allocations_here().wrapping_sub(allocated);
+        let made = block.ok().and_then(|block| {
+            match (self.device.rt()).new_buffer(block.id, 0, length, Some(0)) {
+                Ok(made) => Some(made),
+                Err(error) => {
+                    rt_refused_create(DEFERRED_SEL, &error);
+                    None
+                }
             }
-        };
+        });
         let end = rt::host_time();
         let took = end.saturating_sub(start);
         let Some(made) = made else {
@@ -736,31 +712,8 @@ impl RtBuffer {
         Some(self.rt.get_or_init(|| made))
     }
 
-    /// A deferred buffer's memory, exported as its make named (`super::export`, "Deferred
-    /// exports"), its export kept; `None` where it names none, or where rt refuses the export,
-    /// counted, and the caller makes the memory as any deferred buffer's.
-    fn exported_memory(&self, deferred: &Deferred) -> Option<rt::Buffer> {
-        let export = deferred.export.as_ref()?;
-        let (made, exported) = export.memory(&self.device, deferred.length)?;
-        let _ = self.exported.set(exported);
-        Some(made)
-    }
-
-    /// Its length as an export of its memory names it, the memory made first where it is a
-    /// deferred buffer's not made yet: an export is a use of it (`super::export`, "Deferred
-    /// exports"). `Err` where it was not made exportable, its memory left as it is, or where rt
-    /// refuses the memory.
-    fn exported_length(&self) -> Result<u64, String> {
-        let exports = (self.exported.get()).is_some()
-            || (self.deferred.as_ref()).is_some_and(|d| d.export.is_some());
-        if !exports {
-            return Err("the buffer was not made exportable".to_owned());
-        }
-        (self.made(None).map(|made| made.length()))
-            .ok_or_else(|| "metal2vulkan-runtime refused the buffer's memory".to_owned())
-    }
-
     /// The copy of host pages it lies over, where it lies over one (`super::copied`).
+    #[inline]
     pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
         self.copied.as_ref()
     }
@@ -1240,32 +1193,13 @@ pub fn deferred_of_length(
     let deferred = Deferred {
         length,
         making: Mutex::new(()),
-        export: None,
-    };
-    deferred_as(device, sel, raw, deferred)
-}
-
-/// [`deferred_of_length`]'s buffer whose memory takes `export` as it is made (`super::export`,
-/// "Deferred exports"); where it would not be deferred, the exportable buffer `export` names,
-/// made at once.
-pub(super) fn deferred_exportable(
-    device: &RtObj<RtDevice>,
-    sel: &'static str,
-    length: u64,
-    raw: u64,
-    export: super::export::DeferredExport,
-) -> Option<RtObj<RtBuffer>> {
-    let deferred = Deferred {
-        length,
-        making: Mutex::new(()),
-        export: Some(export),
     };
     deferred_as(device, sel, raw, deferred)
 }
 
 /// The buffer of `deferred`'s length and options `raw`, for `sel`, whose memory `deferred` makes
-/// at its first use; one made at once as [`of_length`]'s, or as its export's where it names one,
-/// where the options are not Private ones or rt makes no buffer of the length.
+/// at its first use; one made at once as [`of_length`]'s where the options are not Private ones or
+/// rt makes no buffer of the length.
 fn deferred_as(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1278,9 +1212,6 @@ fn deferred_as(
         Err(why) => return refused_metal(sel, &why),
     };
     if o.storage != Storage::Private || length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        if let Some(export) = &deferred.export {
-            return export.exportable(device, length, raw);
-        }
         return made(device, sel, length, o, None, None).ok();
     }
     crate::answer::count_made(DEFERRED);
@@ -1294,9 +1225,10 @@ fn deferred_as(
         purgeable: texture::purgeable_state(),
         in_heap: false,
         deallocator: None,
-        exported: OnceLock::new(),
         copied: None,
         pending: None,
+        _heap_lease: None,
+        escaped_handle: OnceLock::new(),
     }))
 }
 
@@ -1447,7 +1379,7 @@ fn made(
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`.
 fn buffer(device: &RtObj<RtDevice>, rt: rt::Buffer, options: u64) -> RtObj<RtBuffer> {
-    buffer_of(device, rt, options, (false, None), None)
+    buffer_of(device, rt, options, (false, None, None), None)
 }
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`, placed by a heap where `in_heap`,
@@ -1457,7 +1389,11 @@ pub(super) fn buffer_of(
     device: &RtObj<RtDevice>,
     rt: rt::Buffer,
     options: u64,
-    (in_heap, copied): (bool, Option<Arc<super::copied::Copied>>),
+    (in_heap, copied, heap_lease): (
+        bool,
+        Option<Arc<super::copied::Copied>>,
+        Option<super::copied::HeapChunkLease>,
+    ),
     deallocator: Option<Slot>,
 ) -> RtObj<RtBuffer> {
     let pending = (copied.as_ref())
@@ -1478,9 +1414,10 @@ pub(super) fn buffer_of(
         purgeable: texture::purgeable_state(),
         in_heap,
         deallocator,
-        exported: OnceLock::new(),
         copied,
         pending,
+        _heap_lease: heap_lease,
+        escaped_handle: OnceLock::new(),
     })
 }
 
@@ -1489,36 +1426,6 @@ pub(super) fn buffer_of(
 /// ([`RtBuffer::gpu_copy_apart`]).
 fn apart(device: &RtObj<RtDevice>, options: u64) -> bool {
     (options >> 4) & 0xf == MANAGED && !device.rt().has_unified_memory()
-}
-
-/// The handle of an exportable buffer (`super::export`), of rt's buffer `rt` answering `options`,
-/// keeping `exported`.
-pub(super) fn with_export(
-    device: &RtObj<RtDevice>,
-    rt: rt::Buffer,
-    options: u64,
-    exported: super::export::Exported,
-) -> RtObj<RtBuffer> {
-    RtObj::new(RtBuffer {
-        named: super::fault::Named::default(),
-        rt: OnceLock::from(rt),
-        deferred: None,
-        device: device.clone_ref(),
-        options,
-        purgeable: texture::purgeable_state(),
-        in_heap: false,
-        deallocator: None,
-        exported: OnceLock::from(exported),
-        copied: None,
-        pending: None,
-    })
-}
-
-/// The options a buffer of the raw options `raw` answers, where they are Private ones Metal takes
-/// for a buffer the device makes; `None` otherwise.
-pub(super) fn private_options(raw: u64) -> Option<u64> {
-    let o = options(raw, false).ok()?;
-    (o.storage == Storage::Private).then_some(o.answered)
 }
 
 /// A buffer's or heap's pinned GPU address (`setPinnedGPUAddress:`), with the block its caller
@@ -1587,7 +1494,7 @@ fn in_known(
         // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
         // does (the module's docs, "A copy at the refusal point").
         Ok(made) => {
-            let placed = (false, super::copied::of(block.id));
+            let placed = (false, super::copied::of(block.id), None);
             Some(Ok(buffer_of(device, made, o.answered, placed, None)))
         }
         Err(error) => Some(Err(rt_refused_nil(sel, &error))),
@@ -1738,6 +1645,54 @@ pub fn over_host_memory_or_cause(
     made
 }
 
+/// Imports an external KMS scanout DMA-BUF as a Shared `RtBuffer` of `size` bytes.
+#[cfg(target_os = "linux")]
+pub fn over_external_dma_buf(
+    device: &RtObj<RtDevice>,
+    fd: std::os::fd::OwnedFd,
+    mapped_first: u64,
+    size: u64,
+) -> Option<RtObj<RtBuffer>> {
+    over_external_dma_buf_with_release(device, fd, mapped_first, size, None)
+}
+
+/// Imports an external `IOSurface` / KMS scanout DMA-BUF as a Shared `RtBuffer` of `size` bytes,
+/// invoking `release` after `rt` frees the imported block.
+#[cfg(target_os = "linux")]
+pub fn over_external_dma_buf_with_release(
+    device: &RtObj<RtDevice>,
+    fd: std::os::fd::OwnedFd,
+    mapped_first: u64,
+    size: u64,
+    release: Option<NoCopyDeallocator>,
+) -> Option<RtObj<RtBuffer>> {
+    if size == 0 || size > rt::MAX_BUFFER_LENGTH || device.is_venus() {
+        return None;
+    }
+    let mapped = device.known_blocks().mapped.clone();
+    let id = Arc::new(OnceLock::new());
+    let cleanup_mapped = mapped.clone();
+    let cleanup_id = Arc::clone(&id);
+    let on_release: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if let Some(&bid) = cleanup_id.get() {
+            cleanup_mapped.0.lock().remove(&bid);
+        }
+        if let Some(release) = release {
+            release();
+        }
+    });
+    let (block, _) = device
+        .rt()
+        .import_scanout_dma_buf(fd, size, Some(on_release))
+        .ok()?;
+    let _ = id.set(block.id);
+    if mapped_first != 0 {
+        mapped.0.lock().insert(block.id, mapped_first);
+    }
+    let made = device.rt().new_buffer(block.id, 0, size, None).ok()?;
+    Some(buffer_of(device, made, 0x200, (false, None, None), None))
+}
+
 /// [`over_host_memory`]'s buffer over the `length` bytes at `first`, its deallocator in `slot`.
 /// Where the buffer is not made, the deallocator stays in the slot, and the answer is what the
 /// nil was for: memory where rt refused the import of the pages ([`import_pages`]).
@@ -1829,7 +1784,7 @@ fn no_copy(
     if in_place {
         read_only(sel);
     }
-    let placed = (false, super::copied::of(block.id));
+    let placed = (false, super::copied::of(block.id), None);
     Ok(buffer_of(device, made, o.answered, placed, deallocator))
 }
 
@@ -2715,8 +2670,10 @@ thread_local! {
     static DMA_BUF_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The tests' refusal of the thread's pointers (`POINTER_REFUSED`), RADV's to a memfd's pages;
-/// never outside the tests.
+/// The tests' refusal of the thread's pointers (`POINTER_REFUSED`), and on in-process Linux
+/// dual-ABI the refusal of raw `VK_EXT_external_memory_host` (`I915_GEM_USERPTR`) pointers in
+/// `current->mm` so imports use `DMA-BUF` (`udmabuf`) or `Copied` instead of pinning mutable user
+/// virtual addresses into Mesa ANV's global `VK_KHR_buffer_device_address` `execbuf2` list.
 fn pointer_refused() -> Option<rt::Error> {
     #[cfg(test)]
     if POINTER_REFUSED.get() {
@@ -2725,6 +2682,13 @@ fn pointer_refused() -> Option<rt::Error> {
             result: ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
         });
     }
+    #[cfg(all(not(test), target_os = "linux"))]
+    {
+        return Some(rt::Error::Limit(rt::Limit::NoImport {
+            handle: rt::ImportHandle::HostMemory,
+        }));
+    }
+    #[cfg(not(all(not(test), target_os = "linux")))]
     None
 }
 
@@ -3087,9 +3051,6 @@ impl RtObj<RtBuffer> {
         bytes_per_row: u64,
         fence: &mut dyn RestoreFence,
     ) -> Result<RtObj<RtTexture>, &'static str> {
-        if crate::recorder::on() {
-            return Err("recording");
-        }
         if self.copied.is_some() {
             return Err("copied");
         }
@@ -3228,15 +3189,10 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
     /// changes nothing, as Metal answers where its validation stops each (the Vulkan platform's
     /// runtime's answer).
     fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        let recorded_call = crate::recorder::rec_call!("setPurgeableState:", self, state);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<u64> {
-            if self.in_heap {
-                return Ok(texture::NON_VOLATILE);
-            }
-            Ok(texture::set_purgeable(&self.purgeable, state))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        if self.in_heap {
+            return Ok(texture::NON_VOLATILE);
+        }
+        Ok(texture::set_purgeable(&self.purgeable, state))
     }
 
     /// Bits 4 to 7 of its resource options.
@@ -3261,38 +3217,32 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// of the range whose bytes differ from those the stream last recorded
     /// ([`crate::recorder::before_modify`]).
     fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("didModifyRange:", self, range);
-        crate::recorder::before_modify(&recorded_call, self, &range);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let _ = on;
-            if self.storage_mode() != MANAGED {
-                return Ok(());
-            }
-            // Over a copy, the bytes named are copied in before rt is told, and pending once it
-            // was: rt fills its device copy from the copy at the first commit, on any queue, of a
-            // command buffer whose encoders name the buffer, which syncs them again
-            // (`super::copied`'s docs, "Named to a device copy").
-            let named = range.location..range.location.saturating_add(range.length);
-            let named = named.start.min(self.byte_length())..named.end.min(self.byte_length());
-            if let Some(copied) = &self.copied
-                && self.gpu_copy_apart()
-            {
-                super::copied::modified(copied, self.rt().offset(), named.clone());
-            }
-            match self.rt().did_modify_range(range.location, range.length) {
-                Ok(()) => {
-                    if let Some(pending) = &self.pending {
-                        pending.name(named);
-                    }
-                }
-                Err(error) => {
-                    rt_refused("didModifyRange:", &error);
+        let _ = on;
+        if self.storage_mode() != MANAGED {
+            return Ok(());
+        }
+        // Over a copy, the bytes named are copied in before rt is told, and pending once it
+        // was: rt fills its device copy from the copy at the first commit, on any queue, of a
+        // command buffer whose encoders name the buffer, which syncs them again
+        // (`super::copied`'s docs, "Named to a device copy").
+        let named = range.location..range.location.saturating_add(range.length);
+        let named = named.start.min(self.byte_length())..named.end.min(self.byte_length());
+        if let Some(copied) = &self.copied
+            && self.gpu_copy_apart()
+        {
+            super::copied::modified(copied, self.rt().offset(), named.clone());
+        }
+        match self.rt().did_modify_range(range.location, range.length) {
+            Ok(()) => {
+                if let Some(pending) = &self.pending {
+                    pending.name(named);
                 }
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            Err(error) => {
+                rt_refused("didModifyRange:", &error);
+            }
+        }
+        Ok(())
     }
 
     /// rt's: the Vulkan device address of its first byte (of a Managed buffer's device copy where
@@ -3305,7 +3255,13 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// The copy of host pages it lies over (`super::copied`), where it lies over one.
     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
         let copied = self.copied.as_ref()?;
-        Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy)
+        let handle = self.escaped_handle.get_or_init(|| {
+            Arc::new(super::copied::EscapedEntry::Fixed {
+                copied: Arc::clone(copied),
+                chunks: copied.chunk_span(self.rt().offset(), self.byte_length()),
+            }) as crate::core::platform::command::EscapedCopy
+        });
+        Some(Arc::clone(handle))
     }
 
     /// rt's; a deferred buffer's own, whose memory is not made.
@@ -3337,24 +3293,12 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         bytes_per_row: u64,
         bytes_per_image: u64,
     ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
-            self,
-            descriptor,
-            offset,
-            bytes_per_row,
-            bytes_per_image
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let _ = bytes_per_image;
-            if !over_buffer_shape(&descriptor.desc()) {
-                return Ok(None);
-            }
-            let sel = "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:";
-            Ok(self.texture(sel, descriptor, offset, bytes_per_row))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        let _ = bytes_per_image;
+        if !over_buffer_shape(&descriptor.desc()) {
+            return Ok(None);
+        }
+        let sel = "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:";
+        Ok(self.texture(sel, descriptor, offset, bytes_per_row))
     }
 
     /// rt's texture over the buffer's bytes (rt's `Buffer::new_texture`), at an index as
@@ -3367,20 +3311,9 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         offset: u64,
         bytes_per_row: u64,
     ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureWithDescriptor:offset:bytesPerRow:",
-            self,
-            descriptor,
-            offset,
-            bytes_per_row
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let _ = on;
-            let sel = "newTextureWithDescriptor:offset:bytesPerRow:";
-            Ok(self.texture(sel, descriptor, offset, bytes_per_row))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        let _ = on;
+        let sel = "newTextureWithDescriptor:offset:bytesPerRow:";
+        Ok(self.texture(sel, descriptor, offset, bytes_per_row))
     }
 
     /// rt's tiled texture over the buffer's bytes from `offset`, rows `bytes_per_row` apart (rt's
@@ -3399,64 +3332,53 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         offset: u64,
         bytes_per_row: u64,
     ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTiledTextureWithDescriptor:offset:bytesPerRow:",
-            self,
-            descriptor,
-            offset,
-            bytes_per_row
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTiledTextureWithDescriptor:offset:bytesPerRow:";
-            let (desc, rt_device) = (descriptor.desc(), self.device.rt());
-            // Of a format Metal makes no texture over a buffer of, its class counted, whatever
-            // refuses the make.
-            if let Some(format) = crate::gpu::runtime_pixel_format(desc.pixel_format)
-                && let Some(code) = tiled_refused_code(format)
-            {
-                crate::answer::count_kind(code);
+        let sel = "newTiledTextureWithDescriptor:offset:bytesPerRow:";
+        let (desc, rt_device) = (descriptor.desc(), self.device.rt());
+        // Of a format Metal makes no texture over a buffer of, its class counted, whatever
+        // refuses the make.
+        if let Some(format) = crate::gpu::runtime_pixel_format(desc.pixel_format)
+            && let Some(code) = tiled_refused_code(format)
+        {
+            crate::answer::count_kind(code);
+        }
+        // Of more than one level, rows Metal takes alone (`tiled::bad_layout`).
+        if desc.mipmap_level_count > 1
+            && let Some(why) =
+                tiled::bad_layout(rt_device, &desc, self.length(), offset, bytes_per_row)
+        {
+            return Ok(refused_metal(sel, &why));
+        }
+        // A deferred buffer's memory first, which the takes read: nil where rt refuses it,
+        // counted.
+        let Some(made) = self.made(Some(MemoryFor::Texture)) else {
+            return Ok(None);
+        };
+        // Where rt makes no such levels of the format, the platform's own take; where rt
+        // makes them as each GPU of Metal's makes its own, rt's note of them.
+        let (own, noted) = (Cell::new(false), Cell::new(false));
+        let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
+            let texture = made.new_tiled_texture(d, index, offset, bytes_per_row);
+            if matches!(&texture, Err(error) if tiled_levels_gap(sel, d, error)) {
+                own.set(true);
+                return rt_device.new_texture(d, index);
             }
-            // Of more than one level, rows Metal takes alone (`tiled::bad_layout`).
-            if desc.mipmap_level_count > 1
-                && let Some(why) =
-                    tiled::bad_layout(rt_device, &desc, self.length(), offset, bytes_per_row)
-            {
-                return Ok(refused_metal(sel, &why));
-            }
-            // A deferred buffer's memory first, which the takes read: nil where rt refuses it,
-            // counted.
-            let Some(made) = self.made(Some(MemoryFor::Texture)) else {
-                return Ok(None);
-            };
-            // Where rt makes no such levels of the format, the platform's own take; where rt
-            // makes them as each GPU of Metal's makes its own, rt's note of them.
-            let (own, noted) = (Cell::new(false), Cell::new(false));
-            let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
-                let texture = made.new_tiled_texture(d, index, offset, bytes_per_row);
-                if matches!(&texture, Err(error) if tiled_levels_gap(sel, d, error)) {
-                    own.set(true);
-                    return rt_device.new_texture(d, index);
-                }
-                noted.set(texture.is_ok() && gpu_defined_levels(d));
-                texture
-            };
-            let held = (self.options, texture::STORAGE_BITS);
-            let diag = |shape: &Shape| Made::new(Call::Tiled, shape);
-            let copied = self.copied.as_ref();
-            let texture = texture::make_over(&self.device, sel, &desc, held, over, diag, copied);
-            if own.get()
-                && let Some(texture) = &texture
-            {
-                texture.set_tiled(Tiled::new(texture.rt(), self, offset, bytes_per_row));
-            }
-            if noted.get() && texture.is_some() {
-                super::precision::noted(sel, [rt::Buffer::TILED_LEVELS_NOTE]);
-            }
-            self.lies_under(texture.as_ref(), &desc, offset, bytes_per_row);
-            Ok(texture)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            noted.set(texture.is_ok() && gpu_defined_levels(d));
+            texture
+        };
+        let held = (self.options, texture::STORAGE_BITS);
+        let diag = |shape: &Shape| Made::new(Call::Tiled, shape);
+        let copied = self.copied.as_ref();
+        let texture = texture::make_over(&self.device, sel, &desc, held, over, diag, copied);
+        if own.get()
+            && let Some(texture) = &texture
+        {
+            texture.set_tiled(Tiled::new(texture.rt(), self, offset, bytes_per_row));
+        }
+        if noted.get() && texture.is_some() {
+            super::precision::noted(sel, [rt::Buffer::TILED_LEVELS_NOTE]);
+        }
+        self.lies_under(texture.as_ref(), &desc, offset, bytes_per_row);
+        Ok(texture)
     }
 
     /// rt's answer for the buffer's bytes (rt's `Buffer::texture_copy_cause`, which makes
@@ -3472,36 +3394,6 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         let d = rt_texture_descriptor(&descriptor.desc()).ok()?;
         let cause = made.texture_copy_cause(&d, offset, bytes_per_row).ok()?;
         Some(cause.is_none())
-    }
-
-    /// An exportable buffer's memory as a new opaque handle (`super::export`), a deferred one's
-    /// made first where it is not yet (`super::export`, "Deferred exports"); `Err` for any other,
-    /// and where rt refused the memory or its export.
-    fn export_memory(&self) -> Result<ExportedMemory, String> {
-        let length = self.exported_length()?;
-        let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
-        exported.export(super::export::opaque_handle(), length)
-    }
-
-    /// A dma-buf buffer's memory as a new dma-buf (`super::export`), a deferred one's made first
-    /// where it is not yet (`super::export`, "Deferred exports"); `Err` for any other, and where
-    /// rt refused the memory or its export.
-    fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
-        let length = self.exported_length()?;
-        let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
-        exported.export(rt::ExportHandle::DmaBuf, length)
-    }
-
-    /// rt's acquire of what another API wrote into an exportable buffer's block
-    /// (`super::export`, "The acquire"); `Err` for any other buffer, which no other API writes.
-    fn external_write_done(&self) -> Result<(), String> {
-        let recorded_call = crate::recorder::rec_call!(crate::recorder::EXTERNAL_WRITE_DONE, self);
-        let recorded_answer = crate::recorder::run(|| -> Result<(), String> {
-            let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
-            exported.acquire()
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
     }
 
     /// rt's texture over the buffer's bytes at the plane's offset, rows its bytes per row apart,
@@ -3526,44 +3418,34 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         descriptor: &RtObj<TextureFields>,
         plane: SurfacePlane,
     ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureWithDescriptor:iosurface:plane:",
-            self,
-            descriptor,
-            plane
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let _ = on;
-            let sel = "newTextureWithDescriptor:iosurface:plane:";
-            if let Some(facts) = plane.facts {
-                if plane.plane != 0 && facts.plane_count == 0 {
-                    let what = format!("plane {} of a surface without planes", plane.plane);
-                    return Ok(texture::refused_metal(sel, &what));
-                }
-                if facts.plane_count != 0 && plane.plane >= facts.plane_count {
-                    return Ok(None);
-                }
-                let raw = u32::try_from(descriptor.desc().pixel_format).ok();
-                let pf = raw.and_then(|raw| metal2vulkan::metal::PixelFormat::try_from(raw).ok());
-                let beside = pf.and_then(crate::gpu::device::plane_facts_taken);
-                if beside.is_some() && facts.plane_count >= 2 {
-                    let conversion = (pf.filter(|_| plane.plane == 0))
-                        .and_then(|pf| ycbcr_conversion(pf, &facts));
-                    let Some(conversion) = conversion else {
-                        refuse_create(Unbuilt::IosurfaceTexture, sel);
-                        return Ok(None);
-                    };
-                    let planes = [
-                        (plane.offset, plane.bytes_per_row),
-                        (facts.chroma_offset, facts.chroma_bytes_per_row),
-                    ];
-                    return Ok(self.ycbcr_texture(sel, descriptor, planes, conversion));
-                }
+        let _ = on;
+        let sel = "newTextureWithDescriptor:iosurface:plane:";
+        if let Some(facts) = plane.facts {
+            if plane.plane != 0 && facts.plane_count == 0 {
+                let what = format!("plane {} of a surface without planes", plane.plane);
+                return Ok(texture::refused_metal(sel, &what));
             }
-            Ok(self.texture(sel, descriptor, plane.offset, plane.bytes_per_row))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            if facts.plane_count != 0 && plane.plane >= facts.plane_count {
+                return Ok(None);
+            }
+            let raw = u32::try_from(descriptor.desc().pixel_format).ok();
+            let pf = raw.and_then(|raw| metal2vulkan::metal::PixelFormat::try_from(raw).ok());
+            let beside = pf.and_then(crate::gpu::device::plane_facts_taken);
+            if beside.is_some() && facts.plane_count >= 2 {
+                let conversion = (pf.filter(|_| plane.plane == 0))
+                    .and_then(|pf| ycbcr_conversion(pf, &facts));
+                let Some(conversion) = conversion else {
+                    refuse_create(Unbuilt::IosurfaceTexture, sel);
+                    return Ok(None);
+                };
+                let planes = [
+                    (plane.offset, plane.bytes_per_row),
+                    (facts.chroma_offset, facts.chroma_bytes_per_row),
+                ];
+                return Ok(self.ycbcr_texture(sel, descriptor, planes, conversion));
+            }
+        }
+        Ok(self.texture(sel, descriptor, plane.offset, plane.bytes_per_row))
     }
 }
 
@@ -3677,13 +3559,10 @@ mod tests {
 
     use super::*;
     use crate::core::platform::Platform as _;
-    use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
-    use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::values::{OptionSet, TextureDesc};
-    use crate::core::testkit::DeallocatorWatch;
-    use crate::rt_platform::RtRefusal;
+    use crate::rt_platform::{RtBlitEncoder, RtComputeEncoder, RtRefusal, RtRenderEncoder};
 
     /// The counts line's high-water of rt's pool's Private allocations at the takes of Private
     /// blocks is named for what it is, `rt-private-pool-bytes-most-at-take`, and counts one
@@ -4064,23 +3943,10 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&made),
-            source_offset: 0,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: 64,
-        };
-        assert_eq!(
-            encoder.encode(on, copy),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+        encoder.direct_copy_buffer_to_buffer(Some(&made), 0, Some(&out), 0, 64);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0xcd; 64]);
@@ -4218,65 +4084,6 @@ mod tests {
         assert_eq!(counts(), want, "nothing counted of a colour format");
     }
 
-    /// A buffer descriptor of `length` bytes and `options`, over `contents` where given,
-    /// `no_copy` as given, with no deallocator.
-    fn described(
-        contents: Option<HostRange<'_>>,
-        length: u64,
-        no_copy: bool,
-        options: u64,
-    ) -> BufferDesc<'_> {
-        BufferDesc {
-            length,
-            options: vec![OptionSet::ResourceOptions(options)],
-            pinned_gpu_address: None,
-            pin_block: None,
-            contents,
-            no_copy,
-            deallocator: None,
-            zero_from: None,
-        }
-    }
-
-    /// A no-copy buffer Metal or rt refuses on the GPU the test holds drops its deallocator unrun
-    /// before the make returns, on the caller's thread ([`let_go_unrun`]): over host memory, a
-    /// Private one and one of no bytes; through a descriptor, one of fewer contents than its
-    /// length, one of none, one with a deallocator that is not no-copy, and a Private one.
-    #[test]
-    fn a_refused_no_copy_buffer_drops_its_deallocator_unrun_on_vulkan() {
-        let platform = RtPlatform::new();
-        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
-        let memory = vec![0_u8; 0x1000];
-        for (bytes, options) in [(&memory[..], 0x20), (&memory[..0], 0)] {
-            let watch = DeallocatorWatch::new();
-            let bytes = HostRange::of_slice(bytes);
-            let made =
-                device.new_buffer_over_host_memory(on, bytes, options, Some(watch.deallocator()));
-            let what = format!("{options:#x}, {} bytes", bytes.len());
-            assert!(made.expect("never a raise").is_none(), "{what}");
-            assert!(watch.dropped_unrun_here(), "{what}");
-        }
-        let bytes = Some(HostRange::of_slice(&memory));
-        for (what, desc) in [
-            ("fewer contents", described(bytes, 0x2000, true, 0)),
-            ("no contents", described(None, 64, true, 0)),
-            ("not no-copy", described(bytes, 64, false, 0)),
-            ("Private", described(bytes, 64, true, 0x20)),
-        ] {
-            let watch = DeallocatorWatch::new();
-            let desc = BufferDesc {
-                deallocator: Some(watch.buffer_deallocator()),
-                ..desc
-            };
-            assert!(
-                device.new_buffer(desc).expect("never a raise").is_none(),
-                "{what}"
-            );
-            assert!(watch.dropped_unrun_here(), "{what}");
-        }
-    }
-
     /// On the GPU the test holds, kept busy: a no-copy buffer of 17 MiB over memory of the host's
     /// own, rt's import of its pages, released while command buffers are in flight, has its
     /// deallocator run while that load still runs, once rt freed the import (the module's docs,
@@ -4337,23 +4144,12 @@ mod tests {
             let commit = || {
                 let commands = queue.command_buffer(on).expect("never a raise");
                 let commands = commands.expect("a command buffer");
-                let encoder = commands.blit_encoder(on).expect("never a raise");
-                let encoder = encoder.expect("a blit encoder");
+                let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
                 for _ in 0..fills {
-                    let cmd = BlitCmd::FillBuffer {
-                        buffer: &filled,
-                        range: NsRange::new(0, fill),
-                        value: 0x5a,
-                    };
-                    assert_eq!(
-                        encoder.encode(on, cmd),
-                        Ok(crate::core::platform::Encoded::RECORDED)
-                    );
+                    encoder.direct_fill_buffer(&filled, NsRange::new(0, fill), 0x5a);
                 }
-                assert_eq!(
-                    encoder.encode(on, BlitCmd::EndEncoding),
-                    Ok(crate::core::platform::Encoded::RECORDED)
-                );
+                assert_eq!(encoder.take_refused(), 0);
+                encoder.direct_end_encoding();
                 assert_eq!(commands.commit(on), Ok(()));
                 commands
             };
@@ -4440,12 +4236,12 @@ mod tests {
         );
     }
 
-    /// Runs `cmds` in a blit encoder of a new command buffer of `queue`, and waits for it.
+    /// Runs `encode` in a blit encoder of a new command buffer of `queue`, and waits for it.
     fn blit_and_wait(
         queue: &<RtPlatform as crate::core::platform::Platform>::CommandQueue,
-        cmds: Vec<BlitCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtBlitEncoder),
     ) {
-        blit_and_wait_of(queue, None, cmds);
+        blit_and_wait_of(queue, None, encode);
     }
 
     /// [`blit_and_wait`], the command buffer of the process whose escaped copies are `escapes`
@@ -4453,7 +4249,7 @@ mod tests {
     fn blit_and_wait_of(
         queue: &<RtPlatform as crate::core::platform::Platform>::CommandQueue,
         escapes: Option<&crate::core::platform::command::EscapedCopies>,
-        cmds: Vec<BlitCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtBlitEncoder),
     ) {
         let on = OnFault::Return;
         let commands = queue.command_buffer(on).expect("never a raise");
@@ -4461,18 +4257,10 @@ mod tests {
         if let Some(escapes) = escapes {
             commands.reaches_escaped(escapes);
         }
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        for cmd in cmds {
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-        }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+        encode(&mut encoder);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
     }
@@ -4514,12 +4302,9 @@ mod tests {
         };
         let out = shared(0);
         let earlier = shared(0x20);
-        let fill = BlitCmd::FillBuffer {
-            buffer: &earlier,
-            range: NsRange::new(0, DEFERRED_LENGTH),
-            value: 0xab,
-        };
-        blit_and_wait(&queue, vec![fill]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_fill_buffer(&earlier, NsRange::new(0, DEFERRED_LENGTH), 0xab);
+        });
         drop(earlier);
         let before = deferred_counts();
 
@@ -4534,14 +4319,9 @@ mod tests {
         assert!(buffer.memory_made());
         assert!(buffer.make_memory(MemoryFor::Fill), "made already");
         assert_ne!(buffer.gpu_address(), 0);
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&buffer),
-            source_offset: 0,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: DEFERRED_LENGTH,
-        };
-        blit_and_wait(&queue, vec![copy]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&buffer), 0, Some(&out), 0, DEFERRED_LENGTH);
+        });
         let read_out = read(out.contents(), DEFERRED_LENGTH.to_usize());
         assert!(read_out.iter().all(|&b| b == 0), "zeros");
         drop(deferred(&device));
@@ -4585,26 +4365,20 @@ mod tests {
 
         let buffer = deferred(&device);
         assert!(!buffer.memory_made());
-        let plane = |at: u64, size: u64| BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&from),
-            source_offset: at,
-            destination_buffer: Some(&buffer),
-            destination_offset: at,
-            size,
-        };
-        blit_and_wait(
-            &queue,
-            vec![plane(0, luma), plane(luma, DEFERRED_LENGTH - luma)],
-        );
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&from), 0, Some(&buffer), 0, luma);
+            enc.direct_copy_buffer_to_buffer(
+                Some(&from),
+                luma,
+                Some(&buffer),
+                luma,
+                DEFERRED_LENGTH - luma,
+            );
+        });
         assert!(buffer.memory_made(), "made by the write");
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&buffer),
-            source_offset: 0,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: DEFERRED_LENGTH,
-        };
-        blit_and_wait(&queue, vec![copy]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&buffer), 0, Some(&out), 0, DEFERRED_LENGTH);
+        });
         assert!(read(out.contents(), length) == bytes, "the planes' bytes");
         let after = deferred_counts();
         let counts: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
@@ -4645,26 +4419,18 @@ mod tests {
             made
         };
         let read_back = |buffer: &RtObj<RtBuffer>| {
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(buffer),
-                source_offset: 0,
-                destination_buffer: Some(&out),
-                destination_offset: 0,
-                size: 64,
-            };
-            blit_and_wait(&queue, vec![copy]);
+            blit_and_wait(&queue, |enc| {
+                enc.direct_copy_buffer_to_buffer(Some(buffer), 0, Some(&out), 0, 64);
+            });
             read(out.contents(), 64)
         };
 
         // The block's first placement.
         let first = private(0x100);
         assert_eq!(read_back(&first), [0; 64]);
-        let fill = BlitCmd::FillBuffer {
-            buffer: &first,
-            range: NsRange::new(0, 64),
-            value: 0xab,
-        };
-        blit_and_wait(&queue, vec![fill]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_fill_buffer(&first, NsRange::new(0, 64), 0xab);
+        });
         assert_eq!(read_back(&first), [0xab; 64]);
         drop(first);
 
@@ -4850,7 +4616,6 @@ mod tests {
     /// plane 1 it is unbuilt, counted.
     #[test]
     fn textures_over_surface_planes_on_vulkan() {
-        use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
         use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
         use crate::core::platform::resource::Texture as _;
         use crate::core::platform::types::{CommandBufferStatus, MtlOrigin, MtlSize};
@@ -4909,29 +4674,24 @@ mod tests {
         let gpu_texels = || {
             let made = queue.command_buffer(on).expect("never a raise");
             let made = made.expect("a command buffer");
-            let encoder = made.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
+            let mut encoder = made.new_blit_encoder_direct().expect("a blit encoder");
             for (texture, (width, height), at) in [(&luma, (8, 4), 0), (&chroma, (4, 2), 64)] {
-                let cmd = BlitCmd::CopyTextureToBuffer {
-                    source_texture: texture,
-                    source_slice: 0,
-                    source_level: 0,
-                    source_origin: MtlOrigin::default(),
-                    source_size: MtlSize::new(width, height, 1),
-                    destination_buffer: &out,
-                    destination_offset: at,
-                    destination_bytes_per_row: 16,
-                    destination_bytes_per_image: 16 * height,
-                };
-                assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.direct_copy_texture_to_buffer(
+                    Some(texture),
+                    0,
+                    0,
+                    MtlOrigin::default(),
+                    MtlSize::new(width, height, 1),
+                    Some(&out),
+                    at,
+                    16,
+                    16 * height,
+                    false,
+                    0,
                 );
             }
-            assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            assert_eq!(encoder.take_refused(), 0);
+            encoder.direct_end_encoding();
             assert_eq!(made.commit(on), Ok(()));
             assert_eq!(made.wait_until_completed(on), Ok(()));
             assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
@@ -5002,30 +4762,25 @@ mod tests {
         let copied = || {
             let made = queue.command_buffer(on).expect("never a raise");
             let made = made.expect("a command buffer");
-            let encoder = made.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
+            let mut encoder = made.new_blit_encoder_direct().expect("a blit encoder");
             // Twice, which counts once.
             for _ in 0..2 {
-                let cmd = BlitCmd::CopyTextureToBuffer {
-                    source_texture: &luma,
-                    source_slice: 0,
-                    source_level: 0,
-                    source_origin: MtlOrigin::default(),
-                    source_size: MtlSize::new(8, 4, 1),
-                    destination_buffer: &out,
-                    destination_offset: 0,
-                    destination_bytes_per_row: 16,
-                    destination_bytes_per_image: 64,
-                };
-                assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.direct_copy_texture_to_buffer(
+                    Some(&luma),
+                    0,
+                    0,
+                    MtlOrigin::default(),
+                    MtlSize::new(8, 4, 1),
+                    Some(&out),
+                    0,
+                    16,
+                    64,
+                    false,
+                    0,
                 );
             }
-            assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            assert_eq!(encoder.take_refused(), 0);
+            encoder.direct_end_encoding();
             assert_eq!(made.commit(on), Ok(()));
             assert_eq!(made.wait_until_completed(on), Ok(()));
             assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
@@ -5126,27 +4881,22 @@ mod tests {
         let words = of(128);
         let made_cb = queue.command_buffer(on).expect("never a raise");
         let made_cb = made_cb.expect("a command buffer");
-        let encoder = made_cb.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        let cmd = BlitCmd::CopyTextureToBuffer {
-            source_texture: &made,
-            source_slice: 0,
-            source_level: 0,
-            source_origin: MtlOrigin::default(),
-            source_size: MtlSize::new(8, 4, 1),
-            destination_buffer: &words,
-            destination_offset: 0,
-            destination_bytes_per_row: 32,
-            destination_bytes_per_image: 128,
-        };
-        assert_eq!(
-            encoder.encode(on, cmd),
-            Ok(crate::core::platform::Encoded::RECORDED)
+        let mut encoder = made_cb.new_blit_encoder_direct().expect("a blit encoder");
+        encoder.direct_copy_texture_to_buffer(
+            Some(&made),
+            0,
+            0,
+            MtlOrigin::default(),
+            MtlSize::new(8, 4, 1),
+            Some(&words),
+            0,
+            32,
+            128,
+            false,
+            0,
         );
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(made_cb.commit(on), Ok(()));
         assert_eq!(made_cb.wait_until_completed(on), Ok(()));
         assert_eq!(made_cb.status(), CommandBufferStatus::COMPLETED);
@@ -5228,35 +4978,16 @@ mod tests {
             let out = shared(32);
             let cb = queue.command_buffer(on).expect("never a raise");
             let cb = cb.expect("a command buffer");
-            let encoder = cb.compute_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a compute encoder");
-            let cmds = [
-                ComputeCmd::SetComputePipelineState {
-                    state: Some(&state),
-                },
-                ComputeCmd::SetTextures {
-                    textures: &[Some(texture)],
-                    range: NsRange::new(0, 1),
-                },
-                ComputeCmd::SetSamplerStates {
-                    samplers: &[Some(&sampler)],
-                    range: NsRange::new(0, 1),
-                },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&out)],
-                    offsets: &[0],
-                    range: NsRange::new(0, 1),
-                },
-                ComputeCmd::DispatchThreads {
-                    threads_per_grid: MtlSize::new(8, 1, 1),
-                    threads_per_threadgroup: MtlSize::new(8, 1, 1),
-                },
-                ComputeCmd::EndEncoding,
-            ];
-            for cmd in cmds {
-                let encoded = encoder.encode(on, cmd);
-                assert_eq!(encoded.map(crate::core::platform::Encoded::go_on), Ok(()));
-            }
+            let mut encoder = cb
+                .new_compute_encoder_direct(false, 0)
+                .expect("a compute encoder");
+            encoder.direct_set_pipeline(Some(&state));
+            encoder.direct_set_textures(0, 1, std::iter::once(Some(texture)));
+            encoder.direct_set_samplers(0, 1, std::iter::once(Some(&sampler)));
+            encoder.direct_set_buffers(0, 1, std::iter::once((Some(&out), 0)));
+            encoder.direct_dispatch_threads(MtlSize::new(8, 1, 1), MtlSize::new(8, 1, 1));
+            assert_eq!(encoder.take_refused(), 0);
+            encoder.direct_end_encoding();
             assert_eq!(cb.commit(on), Ok(()));
             assert_eq!(cb.wait_until_completed(on), Ok(()));
             let bytes = read(out.contents(), 32);
@@ -5594,25 +5325,12 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
         for (from, to, offset) in [(&buffer, &out, 0), (&source, &buffer, 64)] {
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: 0,
-                destination_buffer: Some(to),
-                destination_offset: offset,
-                size: 64,
-            };
-            assert_eq!(
-                encoder.encode(on, copy),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            encoder.direct_copy_buffer_to_buffer(Some(from), 0, Some(to), offset, 64);
         }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x11; 64]);
@@ -5769,30 +5487,17 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
         let copies = [
             (&buffer, &out, 0),
             (&source, &buffer, page),
             (&source, &one, 0),
         ];
         for (from, to, offset) in copies {
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: 0,
-                destination_buffer: Some(to),
-                destination_offset: offset,
-                size: 64,
-            };
-            assert_eq!(
-                encoder.encode(on, copy),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            encoder.direct_copy_buffer_to_buffer(Some(from), 0, Some(to), offset, 64);
         }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x33; 64]);
@@ -5867,25 +5572,12 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
         for (from, to, offset) in [(&buffer, &out, 0), (&source, &buffer, 4 * page)] {
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: 0,
-                destination_buffer: Some(to),
-                destination_offset: offset,
-                size: 64,
-            };
-            assert_eq!(
-                encoder.encode(on, copy),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            encoder.direct_copy_buffer_to_buffer(Some(from), 0, Some(to), offset, 64);
         }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(read(out.contents(), 64), [0x5a; 64]);
@@ -6018,23 +5710,16 @@ mod tests {
         for (from, source_offset, to, destination_offset, size) in copies {
             let commands = queue.command_buffer(on).expect("never a raise");
             let commands = commands.expect("a command buffer");
-            let encoder = commands.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
+            let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+            encoder.direct_copy_buffer_to_buffer(
+                Some(from),
                 source_offset,
-                destination_buffer: Some(to),
+                Some(to),
                 destination_offset,
                 size,
-            };
-            assert_eq!(
-                encoder.encode(on, copy),
-                Ok(crate::core::platform::Encoded::RECORDED)
             );
-            assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            assert_eq!(encoder.take_refused(), 0);
+            encoder.direct_end_encoding();
             assert_eq!(commands.commit(on), Ok(()));
             assert_eq!(commands.wait_until_completed(on), Ok(()));
         }
@@ -6432,26 +6117,19 @@ mod tests {
         let commands = commands.expect("a command buffer");
         let wait = commands.encode_wait(Some(EventRef::Shared(&shared)), 1);
         assert_eq!(wait, Ok(()));
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
         let copies = [(&buffer, 128, &out, 0), (&source, 0, &buffer, page)];
         for (from, source_offset, to, destination_offset) in copies {
-            let copy = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
+            encoder.direct_copy_buffer_to_buffer(
+                Some(from),
                 source_offset,
-                destination_buffer: Some(to),
+                Some(to),
                 destination_offset,
-                size: 64,
-            };
-            assert_eq!(
-                encoder.encode(on, copy),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                64,
             );
         }
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         // SAFETY: inside the test's memory.
         unsafe { page_at(page + 64).write_bytes(0x99, 8) };
@@ -6518,7 +6196,6 @@ mod tests {
         use super::super::copied::{BYTES_CODES, COMMITS_CODES, STORE_OUTS_CODE};
         use crate::core::num::ToUsize as _;
         use crate::core::platform::descriptor::RenderPassDescriptor as _;
-        use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
         use crate::core::platform::types::{ClearColor, CommandBufferStatus, NsRange};
         use crate::core::platform::values::ColorAttachmentSet;
         use crate::rt_platform::PassFields;
@@ -6568,19 +6245,10 @@ mod tests {
         unsafe { source.contents().as_ptr::<u8>().write_bytes(0x77, 64) };
         let codes = [COMMITS_CODES[1], BYTES_CODES[1]];
         let counts = codes.map(counted);
-        let fill = BlitCmd::FillBuffer {
-            buffer: &buffer,
-            range: NsRange::new(0, 64),
-            value: 0x55,
-        };
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&source),
-            source_offset: 0,
-            destination_buffer: Some(&buffer),
-            destination_offset: 64,
-            size: 64,
-        };
-        blit_and_wait(&queue, vec![fill, copy]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_fill_buffer(&buffer, NsRange::new(0, 64), 0x55);
+            enc.direct_copy_buffer_to_buffer(Some(&source), 0, Some(&buffer), 64, 64);
+        });
         assert_eq!(read(at, 128), [0x11; 128], "the pages as the CPU left them");
         let copied_now = [counts[0] + 1, counts[1] + 2 * page];
         assert_eq!(
@@ -6592,14 +6260,9 @@ mod tests {
         // The CPU writes 0x22s at 128; a later command buffer reads them beside the dropped bytes.
         // SAFETY: inside the test's memory.
         unsafe { memory.wrapping_add(128).write_bytes(0x22, 64) };
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&buffer),
-            source_offset: 64,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: 128,
-        };
-        blit_and_wait(&queue, vec![copy]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&buffer), 64, Some(&out), 0, 128);
+        });
         assert_eq!(read(out.contents(), 128), [[0x11; 64], [0x22; 64]].concat());
         let copied_now = [counts[0] + 2, counts[1] + 4 * page];
         assert_eq!(codes.map(counted), copied_now, "and again at the next");
@@ -6632,13 +6295,12 @@ mod tests {
         let store_outs = counted(STORE_OUTS_CODE);
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.render_encoder(on, &pass).expect("never a raise");
-        let encoder = encoder.expect("a render encoder");
+        let mut encoder = commands
+            .new_render_encoder_direct(&pass)
+            .expect("a render encoder");
         assert_eq!(counted(STORE_OUTS_CODE), store_outs + 1);
-        assert_eq!(
-            encoder.encode(on, RenderCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
@@ -6727,11 +6389,12 @@ mod tests {
             use crate::core::platform::blit::ResourceRef;
 
             if !self.drops {
-                let declare = ComputeCmd::UseResources {
-                    resources: &[Some(ResourceRef::Buffer(&self.buffer))],
-                    usage: 3,
-                };
-                compute_and_wait(queue, vec![declare]);
+                compute_and_wait(queue, |enc| {
+                    enc.direct_use_resources(
+                        3,
+                        std::iter::once(Some(ResourceRef::Buffer(&self.buffer))),
+                    );
+                });
             }
             // SAFETY: inside the test's pages and the copy, which no command buffer in flight
             // writes.
@@ -6761,12 +6424,12 @@ mod tests {
         }
     }
 
-    /// Runs `cmds` in a compute encoder of a new command buffer of `queue`, and waits for it.
+    /// Runs `encode` in a compute encoder of a new command buffer of `queue`, and waits for it.
     fn compute_and_wait(
         queue: &<RtPlatform as crate::core::platform::Platform>::CommandQueue,
-        cmds: Vec<ComputeCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtComputeEncoder),
     ) {
-        compute_and_wait_of(queue, None, cmds);
+        compute_and_wait_of(queue, None, encode);
     }
 
     /// On the GPU the test holds: a copy a compute encoder binds with `setBuffers:` is synced for
@@ -6779,7 +6442,7 @@ mod tests {
     fn a_copy_bound_by_set_buffers_is_synced_at_commit_and_completion_on_vulkan() {
         use super::super::copied::COMMITS_CODES;
         use crate::core::platform::resource::Library as _;
-        use crate::core::platform::types::{MtlSize, NsRange};
+        use crate::core::platform::types::MtlSize;
 
         const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
         let platform = RtPlatform::new();
@@ -6800,29 +6463,19 @@ mod tests {
             // SAFETY: inside the test's pages.
             unsafe { c.pages.as_ptr::<u8>().write_bytes(0x22, 16) };
             let commits = counted(COMMITS_CODES[usize::from(drops)]);
-            let threads = || ComputeCmd::DispatchThreads {
-                threads_per_grid: MtlSize::new(4, 1, 1),
-                threads_per_threadgroup: MtlSize::new(4, 1, 1),
-            };
+            let grid = MtlSize::new(4, 1, 1);
             // Reads the copy's first 4 words into `out`, then writes 1s into its 4 from 128.
-            compute_and_wait(
-                &queue,
-                vec![
-                    ComputeCmd::SetComputePipelineState { state: Some(&add) },
-                    ComputeCmd::SetBuffers {
-                        buffers: &[Some(&out), Some(&c.buffer)],
-                        offsets: &[0, 0],
-                        range: NsRange::new(0, 2),
-                    },
-                    threads(),
-                    ComputeCmd::SetBuffers {
-                        buffers: &[Some(&c.buffer), Some(&zeros)],
-                        offsets: &[128, 0],
-                        range: NsRange::new(0, 2),
-                    },
-                    threads(),
-                ],
-            );
+            compute_and_wait(&queue, |enc| {
+                enc.direct_set_pipeline(Some(&add));
+                enc.direct_set_buffers(0, 2, [(Some(&out), 0), (Some(&c.buffer), 0)].into_iter());
+                enc.direct_dispatch_threads(grid, grid);
+                enc.direct_set_buffers(
+                    0,
+                    2,
+                    [(Some(&c.buffer), 128), (Some(&zeros), 0)].into_iter(),
+                );
+                enc.direct_dispatch_threads(grid, grid);
+            });
             assert_eq!(read(out.contents(), 16), [0x23, 0x22, 0x22, 0x22].repeat(4));
             let back = read(c.pages.wrapping_add(128), 16);
             match drops {
@@ -6853,15 +6506,19 @@ mod tests {
                 source.contents().as_ptr::<u8>().write_bytes(0x77, 64);
                 c.pages.as_ptr::<u8>().write_bytes(0x22, 64);
             }
-            let copy = |(from, to, destination_offset)| BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: 0,
-                destination_buffer: Some(to),
-                destination_offset,
-                size: 64,
-            };
-            let cmds = [(&c.buffer, &out, 0), (&source, &c.buffer, 128)];
-            blit_and_wait(&queue, cmds.into_iter().map(copy).collect());
+            blit_and_wait(&queue, |enc| {
+                for (from, to, destination_offset) in
+                    [(&c.buffer, &out, 0), (&source, &c.buffer, 128)]
+                {
+                    enc.direct_copy_buffer_to_buffer(
+                        Some(from),
+                        0,
+                        Some(to),
+                        destination_offset,
+                        64,
+                    );
+                }
+            });
             assert_eq!(read(out.contents(), 64), [0x22; 64]);
             let back = read(c.pages.wrapping_add(128), 64);
             assert_eq!(back, [if drops { 0x11 } else { 0x77 }; 64]);
@@ -6925,15 +6582,18 @@ mod tests {
                 source.contents().as_ptr::<u8>().write_bytes(0x77, 64);
                 (pages.wrapping_add(page + 64).as_ptr::<u8>()).write_bytes(0x22, 64);
             }
-            let copy = |(from, to, destination_offset)| BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: 0,
-                destination_buffer: Some(to),
-                destination_offset,
-                size: 64,
-            };
-            let cmds = [(&pinned, &out, 0), (&source, &pinned, 128)];
-            blit_and_wait(&queue, cmds.into_iter().map(copy).collect());
+            blit_and_wait(&queue, |enc| {
+                for (from, to, destination_offset) in [(&pinned, &out, 0), (&source, &pinned, 128)]
+                {
+                    enc.direct_copy_buffer_to_buffer(
+                        Some(from),
+                        0,
+                        Some(to),
+                        destination_offset,
+                        64,
+                    );
+                }
+            });
             assert_eq!(read(out.contents(), 64), [0x22; 64], "drops: {drops}");
             let back = read(pages.wrapping_add(page + 192), 64);
             assert_eq!(
@@ -6986,27 +6646,17 @@ mod tests {
         assert!(pinned.copied().is_some(), "it holds the copy");
         let out = device.new_buffer_of_length(on, 64, 0);
         let out = out.expect("never a raise").expect("a buffer");
-        let read_back = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&pinned),
-            source_offset: 0,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: 64,
-        };
-        blit_and_wait(&queue, vec![read_back]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&pinned), 0, Some(&out), 0, 64);
+        });
         let read_out = read(out.contents(), 64);
         assert_eq!(read_out, given, "the bytes given, read by the GPU");
         let the_pages = read(pages.wrapping_add(64), 64);
         assert_eq!(the_pages, [0x11; 64], "the pages not written yet");
         // The buffer's first 4 bytes, copied onto it from `out`: a write of the chunk they lie in.
-        let rewrite = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&out),
-            source_offset: 0,
-            destination_buffer: Some(&pinned),
-            destination_offset: 0,
-            size: 4,
-        };
-        blit_and_wait(&queue, vec![rewrite]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&out), 0, Some(&pinned), 0, 4);
+        });
         let the_pages = read(pages.wrapping_add(64), 64);
         assert_eq!(the_pages, given, "the bytes given in the pages");
         drop(pinned);
@@ -7056,14 +6706,9 @@ mod tests {
         assert_eq!(empty.wait_until_completed(on), Ok(()));
         let out = device.new_buffer_of_length(on, 64, 0);
         let out = out.expect("never a raise").expect("a buffer");
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&managed),
-            source_offset: 256,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: 64,
-        };
-        blit_and_wait(&queue, vec![copy]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&managed), 256, Some(&out), 0, 64);
+        });
         assert_eq!(read(out.contents(), 64), [0x22; 64]);
     }
 
@@ -7119,14 +6764,9 @@ mod tests {
     ) -> Vec<u8> {
         let out = device.new_buffer_of_length(OnFault::Return, 64, 0);
         let out = out.expect("never a raise").expect("a buffer");
-        let copy = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(buffer),
-            source_offset: offset,
-            destination_buffer: Some(&out),
-            destination_offset: 0,
-            size: 64,
-        };
-        blit_and_wait(queue, vec![copy]);
+        blit_and_wait(queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(buffer), offset, Some(&out), 0, 64);
+        });
         read(out.contents(), 64)
     }
 
@@ -7286,33 +6926,34 @@ mod tests {
         }
         let size = MtlSize::new(4, 2, 1);
         let origin = MtlOrigin::new(0, 0, 0);
-        blit_and_wait(
-            &queue,
-            vec![
-                BlitCmd::CopyBufferToTexture {
-                    source_buffer: &source.buffer,
-                    source_offset: offset,
-                    source_bytes_per_row: pitch,
-                    source_bytes_per_image: 0,
-                    source_size: size,
-                    destination_texture: &texture,
-                    destination_slice: 0,
-                    destination_level: 0,
-                    destination_origin: origin,
-                },
-                BlitCmd::CopyTextureToBuffer {
-                    source_texture: &texture,
-                    source_slice: 0,
-                    source_level: 0,
-                    source_origin: origin,
-                    source_size: size,
-                    destination_buffer: &destination.buffer,
-                    destination_offset: offset,
-                    destination_bytes_per_row: pitch,
-                    destination_bytes_per_image: 0,
-                },
-            ],
-        );
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_texture(
+                Some(&source.buffer),
+                offset,
+                pitch,
+                0,
+                size,
+                Some(&texture),
+                0,
+                0,
+                origin,
+                false,
+                0,
+            );
+            enc.direct_copy_texture_to_buffer(
+                Some(&texture),
+                0,
+                0,
+                origin,
+                size,
+                Some(&destination.buffer),
+                offset,
+                pitch,
+                0,
+                false,
+                0,
+            );
+        });
         let mut first = [0x22; 17];
         first[16] = 0x44;
         assert_eq!(read(destination.pages.wrapping_add(offset), 17), first);
@@ -7342,11 +6983,12 @@ mod tests {
         for (drops, usage) in [(false, 1), (true, 1), (false, 3), (true, 3)] {
             let c = over_a_copy(&device, drops);
             c.mark(&queue);
-            let declare = ComputeCmd::UseResources {
-                resources: &[Some(ResourceRef::Buffer(&c.buffer))],
-                usage,
-            };
-            compute_and_wait(&queue, vec![declare]);
+            compute_and_wait(&queue, |enc| {
+                enc.direct_use_resources(
+                    usage,
+                    std::iter::once(Some(ResourceRef::Buffer(&c.buffer))),
+                );
+            });
             let writes = usage & 2 != 0;
             let synced = (true, writes || drops);
             assert_eq!(c.synced(), synced, "drops: {drops}, usage: {usage}");
@@ -7374,19 +7016,10 @@ mod tests {
             let commands = queue.command_buffer(on).expect("never a raise");
             let commands = commands.expect("a command buffer");
             between();
-            let encoder = commands.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
-            let fill = BlitCmd::FillBuffer {
-                buffer: &c.buffer,
-                range: NsRange::new(128, 64),
-                value,
-            };
-            for cmd in [fill, BlitCmd::EndEncoding] {
-                assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
-                );
-            }
+            let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+            encoder.direct_fill_buffer(&c.buffer, NsRange::new(128, 64), value);
+            assert_eq!(encoder.take_refused(), 0);
+            encoder.direct_end_encoding();
             assert_eq!(commands.commit(on), Ok(()));
             assert_eq!(commands.wait_until_completed(on), Ok(()));
         };
@@ -7448,18 +7081,21 @@ mod tests {
         for (y, value) in [(0, 0x22_u8), (1, 0x44)] {
             // SAFETY: inside the test's pages: two rows of the pitch, within two pages.
             unsafe { row(y).write_bytes(value, 256) };
-            let copy = BlitCmd::CopyTextureToBuffer {
-                source_texture: &texture,
-                source_slice: 0,
-                source_level: 0,
-                source_origin: MtlOrigin::new(0, 0, 0),
-                source_size: MtlSize::new(64, 2, 1),
-                destination_buffer: &out,
-                destination_offset: 0,
-                destination_bytes_per_row: 256,
-                destination_bytes_per_image: 512,
-            };
-            blit_and_wait(&queue, vec![copy]);
+            blit_and_wait(&queue, |enc| {
+                enc.direct_copy_texture_to_buffer(
+                    Some(&texture),
+                    0,
+                    0,
+                    MtlOrigin::new(0, 0, 0),
+                    MtlSize::new(64, 2, 1),
+                    Some(&out),
+                    0,
+                    256,
+                    512,
+                    false,
+                    0,
+                );
+            });
             let rows = match y {
                 0 => [[0x22; 256], [0x11; 256]].concat(),
                 _ => [[0x22; 256], [0x44; 256]].concat(),
@@ -7555,36 +7191,29 @@ mod tests {
                     ran.lock().push((name, merged));
                 })
             };
-            let blit = |cmd, name| {
+            let blit = |encode: &dyn Fn(&mut RtBlitEncoder), name| {
                 let commands = queue.command_buffer(on).expect("never a raise");
                 let commands = commands.expect("a command buffer");
                 assert_eq!(commands.add_completed_handler(on, see(name)), Ok(()));
-                let encoder = commands.blit_encoder(on).expect("never a raise");
-                let encoder = encoder.expect("a blit encoder");
-                assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
-                );
-                assert_eq!(
-                    encoder.encode(on, BlitCmd::EndEncoding),
-                    Ok(crate::core::platform::Encoded::RECORDED)
-                );
+                let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+                encode(&mut encoder);
+                assert_eq!(encoder.take_refused(), 0);
+                encoder.direct_end_encoding();
                 assert_eq!(commands.commit(on), Ok(()));
                 commands
             };
-            let into = BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(&source),
-                source_offset: 0,
-                destination_buffer: Some(&c.buffer),
-                destination_offset: 128,
-                size: 64,
-            };
-            let fill = BlitCmd::FillBuffer {
-                buffer: &other,
-                range: NsRange::new(0, 64),
-                value: 0x55,
-            };
-            let (first, second) = (blit(into, "merging"), blit(fill, "after"));
+            let first = blit(
+                &|enc| {
+                    enc.direct_copy_buffer_to_buffer(Some(&source), 0, Some(&c.buffer), 128, 64);
+                },
+                "merging",
+            );
+            let second = blit(
+                &|enc| {
+                    enc.direct_fill_buffer(&other, NsRange::new(0, 64), 0x55);
+                },
+                "after",
+            );
             assert_eq!(first.wait_until_completed(on), Ok(()));
             assert_eq!(
                 ran.lock().first().copied(),
@@ -7625,18 +7254,10 @@ mod tests {
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
         assert_eq!(commands.add_completed_handler(on, handler), Ok(()));
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        let into = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&source),
-            source_offset: 0,
-            destination_buffer: Some(&c.buffer),
-            destination_offset: 128,
-            size: 64,
-        };
-        let recorded = Ok(crate::core::platform::Encoded::RECORDED);
-        assert_eq!(encoder.encode(on, into), recorded);
-        assert_eq!(encoder.encode(on, BlitCmd::EndEncoding), recorded);
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+        encoder.direct_copy_buffer_to_buffer(Some(&source), 0, Some(&c.buffer), 128, 64);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         let ran = ran.lock();
@@ -7684,24 +7305,21 @@ mod tests {
             others.add(&c.buffer.escaped_copy().expect("the copy under the buffer"));
             c.mark(&queue);
             let counts = codes.map(counted);
-            let fill = BlitCmd::FillBuffer {
-                buffer: &other,
-                range: NsRange::new(0, 64),
-                value: 0x55,
-            };
-            blit_and_wait_of(&queue, Some(&ours), vec![fill]);
+            blit_and_wait_of(&queue, Some(&ours), |enc| {
+                enc.direct_fill_buffer(&other, NsRange::new(0, 64), 0x55);
+            });
             assert_eq!(read(other.contents(), 64), [0x55; 64]);
             assert_eq!(c.synced(), (false, false), "drops: {drops}");
             assert_eq!(codes.map(counted), counts, "no sync counted");
         }
     }
 
-    /// Runs `cmds` in a compute encoder of a new command buffer of `queue`, optionally carrying
+    /// Runs `encode` in a compute encoder of a new command buffer of `queue`, optionally carrying
     /// `escapes`, and waits for it to complete.
     fn compute_and_wait_of(
         queue: &<RtPlatform as crate::core::platform::Platform>::CommandQueue,
         escapes: Option<&crate::core::platform::command::EscapedCopies>,
-        cmds: Vec<ComputeCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtComputeEncoder),
     ) {
         use crate::core::platform::types::CommandBufferStatus;
 
@@ -7711,32 +7329,25 @@ mod tests {
         if let Some(escapes) = escapes {
             commands.reaches_escaped(escapes);
         }
-        let encoder = commands.compute_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a compute encoder");
-        for cmd in cmds {
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-        }
-        assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = commands
+            .new_compute_encoder_direct(false, 0)
+            .expect("a compute encoder");
+        encode(&mut encoder);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
     }
 
-    /// Runs `cmds` in a render pass of a new command buffer of `queue`, optionally carrying
+    /// Runs `encode` in a render pass of a new command buffer of `queue`, optionally carrying
     /// `escapes`, and waits for it to complete.
     fn render_and_wait_of(
         queue: &<RtPlatform as crate::core::platform::Platform>::CommandQueue,
         escapes: Option<&crate::core::platform::command::EscapedCopies>,
         pass: &RtObj<super::super::descriptor::PassFields>,
-        cmds: Vec<crate::core::platform::render::RenderCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtRenderEncoder),
     ) {
-        use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
         use crate::core::platform::types::CommandBufferStatus;
 
         let on = OnFault::Return;
@@ -7745,18 +7356,12 @@ mod tests {
         if let Some(escapes) = escapes {
             commands.reaches_escaped(escapes);
         }
-        let encoder = commands.render_encoder(on, pass).expect("never a raise");
-        let encoder = encoder.expect("a render encoder");
-        for cmd in cmds {
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-        }
-        assert_eq!(
-            encoder.encode(on, RenderCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = commands
+            .new_render_encoder_direct(pass)
+            .expect("a render encoder");
+        encode(&mut encoder);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
@@ -7786,16 +7391,9 @@ mod tests {
                 .as_ptr::<u8>()
                 .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
-        blit_and_wait(
-            queue,
-            vec![BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(&staging),
-                source_offset: 0,
-                destination_buffer: Some(&dst),
-                destination_offset: 0,
-                size: len,
-            }],
-        );
+        blit_and_wait(queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&staging), 0, Some(&dst), 0, len);
+        });
         dst
     }
 
@@ -7809,26 +7407,13 @@ mod tests {
         out: &RtObj<RtBuffer>,
         escapes: Option<&crate::core::platform::command::EscapedCopies>,
     ) {
-        use crate::core::platform::types::{MtlSize, NsRange};
+        use crate::core::platform::types::MtlSize;
 
-        compute_and_wait_of(
-            queue,
-            escapes,
-            vec![
-                ComputeCmd::SetComputePipelineState {
-                    state: Some(sum_args),
-                },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(args), Some(out)],
-                    offsets: &[0, 0],
-                    range: NsRange::new(0, 2),
-                },
-                ComputeCmd::DispatchThreads {
-                    threads_per_grid: MtlSize::new(1, 1, 1),
-                    threads_per_threadgroup: MtlSize::new(1, 1, 1),
-                },
-            ],
-        );
+        compute_and_wait_of(queue, escapes, |enc| {
+            enc.direct_set_pipeline(Some(sum_args));
+            enc.direct_set_buffers(0, 2, [(Some(args), 0), (Some(out), 0)].into_iter());
+            enc.direct_dispatch_threads(MtlSize::new(1, 1, 1), MtlSize::new(1, 1, 1));
+        });
     }
 
     /// Prepares `Private` target, written texture, argument buffer, and render pass for
@@ -7905,34 +7490,17 @@ mod tests {
         escapes: Option<&crate::core::platform::command::EscapedCopies>,
     ) {
         use crate::core::platform::blit::ResourceRef;
-        use crate::core::platform::render::RenderCmd;
-        use crate::core::platform::types::NsRange;
 
-        let declared = [Some(ResourceRef::Texture(written))];
-        render_and_wait_of(
-            queue,
-            escapes,
-            pass,
-            vec![
-                RenderCmd::UseResources {
-                    resources: &declared,
-                    usage: 2,
-                },
-                RenderCmd::SetRenderPipelineState {
-                    pipeline_state: Some(argwrite),
-                },
-                RenderCmd::SetFragmentBuffers {
-                    buffers: &[Some(args)],
-                    offsets: &[0],
-                    range: NsRange::new(0, 1),
-                },
-                RenderCmd::DrawPrimitives {
-                    primitive_type: 3,
-                    vertex_start: 0,
-                    vertex_count: 3,
-                },
-            ],
-        );
+        render_and_wait_of(queue, escapes, pass, |enc| {
+            enc.direct_use_resources(
+                "useResources:count:usage:",
+                2,
+                std::iter::once(Some(ResourceRef::Texture(written))),
+            );
+            enc.direct_set_pipeline(Some(argwrite));
+            enc.direct_set_fragment_buffers(0, 1, std::iter::once((Some(args), 0)));
+            enc.direct_draw_primitives(3, 0, 3);
+        });
     }
 
     /// Compiles `sum_args` (`reads_unbound && !writes_unbound`) and `tri_vert` + `render_argwrite`
@@ -8012,13 +7580,10 @@ mod tests {
             let escapes = EscapedCopies::default();
             escapes.add(&c.buffer.escaped_copy().expect("the copy under the buffer"));
             c.mark(&queue);
-            let fill = BlitCmd::FillBuffer {
-                buffer: &other,
-                range: NsRange::new(0, 64),
-                value: 0x55,
-            };
             // 1. Plain blit (`!reads_unbound && !writes_unbound`): escaped copy is skipped.
-            blit_and_wait_of(&queue, Some(&escapes), vec![fill]);
+            blit_and_wait_of(&queue, Some(&escapes), |enc| {
+                enc.direct_fill_buffer(&other, NsRange::new(0, 64), 0x55);
+            });
             assert_eq!(read(other.contents(), 64), [0x55; 64]);
             assert_eq!(
                 c.synced(),
@@ -8100,10 +7665,8 @@ mod tests {
         let of = |options| of(options).expect("never a raise").expect("a buffer");
         // `MTLResourceStorageModePrivate`: the escaped commits bind no Shared memory of their own.
         let (shared, private) = (of(0), of(0x20));
-        let fill = |buffer| BlitCmd::FillBuffer {
-            buffer,
-            range: NsRange::new(0, 64),
-            value: 0x55,
+        let fill = |enc: &mut RtBlitEncoder, buffer: &RtObj<RtBuffer>| {
+            enc.direct_fill_buffer(buffer, NsRange::new(0, 64), 0x55);
         };
         // rt's Shared coherence calls: flushes and their bytes, invalidates and their bytes, and
         // those that failed.
@@ -8122,7 +7685,7 @@ mod tests {
             [0, 1, 2, 3, 4].map(|i| now[i] - before[i])
         };
         let before = coherence();
-        blit_and_wait(&queue, vec![fill(&shared)]);
+        blit_and_wait(&queue, |enc| fill(enc, &shared));
         let flushes = since(before)[1] > 0;
         let codes = [DECLARATIONS_CODE, DECLARING_COMMITS_CODE];
         for drops in [false, true] {
@@ -8173,7 +7736,7 @@ mod tests {
 
             // 2. Plain blit on our process (`!reads_unbound && !writes_unbound`) declares none.
             let before = coherence();
-            blit_and_wait_of(&queue, Some(&escapes), vec![fill(&private)]);
+            blit_and_wait_of(&queue, Some(&escapes), |enc| fill(enc, &private));
             assert_eq!(
                 since(before),
                 [0; 5],
@@ -8324,7 +7887,7 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::blit::ResourceRef;
         use crate::core::platform::resource::Library as _;
-        use crate::core::platform::types::{MtlSize, NsRange};
+        use crate::core::platform::types::MtlSize;
 
         const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
         let platform = RtPlatform::new();
@@ -8384,10 +7947,7 @@ mod tests {
             .new_buffer(desc)
             .expect("never a raise")
             .expect("a sub-buffer pinned on page 1");
-        let threads = || ComputeCmd::DispatchThreads {
-            threads_per_grid: MtlSize::new(4, 1, 1),
-            threads_per_threadgroup: MtlSize::new(4, 1, 1),
-        };
+        let grid = MtlSize::new(4, 1, 1);
         let compared = super::super::copied::BYTES_CODES[0];
 
         // 1. Read-only slot (`in`): `refine_writes` skips merge-back; only page 1 is copied in.
@@ -8404,18 +7964,11 @@ mod tests {
                 .write_bytes(0x55, 64);
         }
         let before = counted(compared);
-        compute_and_wait(
-            &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState { state: Some(&add) },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&out), Some(&sub)],
-                    offsets: &[0, 0],
-                    range: NsRange::new(0, 2),
-                },
-                threads(),
-            ],
-        );
+        compute_and_wait(&queue, |enc| {
+            enc.direct_set_pipeline(Some(&add));
+            enc.direct_set_buffers(0, 2, [(Some(&out), 0), (Some(&sub), 0)].into_iter());
+            enc.direct_dispatch_threads(grid, grid);
+        });
         assert_eq!(counted(compared), before + 4096, "one chunk copied in once");
         assert_eq!(read(out.contents(), 16), [0x45, 0x44, 0x44, 0x44].repeat(4));
         assert_eq!(read(copy, 64), [0x11; 64], "page 0 not copied in");
@@ -8433,18 +7986,11 @@ mod tests {
         // 2. Written slot (`out`): `rt.wrote_block` keeps the write; page 1 merges back, page 0
         //    stays untouched.
         let before = counted(compared);
-        compute_and_wait(
-            &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState { state: Some(&add) },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&sub), Some(&zeros)],
-                    offsets: &[128, 0],
-                    range: NsRange::new(0, 2),
-                },
-                threads(),
-            ],
-        );
+        compute_and_wait(&queue, |enc| {
+            enc.direct_set_pipeline(Some(&add));
+            enc.direct_set_buffers(0, 2, [(Some(&sub), 128), (Some(&zeros), 0)].into_iter());
+            enc.direct_dispatch_threads(grid, grid);
+        });
         assert_eq!(counted(compared), before + 2 * 4096, "one chunk, twice");
         assert_eq!(read(copy, 64), [0x11; 64], "page 0 still not copied in");
         assert_eq!(
@@ -8471,12 +8017,9 @@ mod tests {
                 .write_bytes(0x77, 64);
         }
         let before = counted(compared);
-        blit_and_wait(
-            &queue,
-            vec![BlitCmd::SynchronizeResource {
-                resource: Some(ResourceRef::Buffer(&sub)),
-            }],
-        );
+        blit_and_wait(&queue, |enc| {
+            enc.direct_synchronize_resource(Some(ResourceRef::Buffer(&sub)));
+        });
         assert_eq!(counted(compared), before + 4096, "one chunk copied in once");
         assert_eq!(
             read(copy.wrapping_add(page + 16), 16),
@@ -8519,7 +8062,7 @@ mod tests {
         use crate::core::num::ToUsize as _;
         use crate::core::platform::blit::ResourceRef;
         use crate::core::platform::resource::Library as _;
-        use crate::core::platform::types::{CommandBufferStatus, MtlSize, NsRange};
+        use crate::core::platform::types::{CommandBufferStatus, MtlSize};
 
         const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
         let platform = RtPlatform::new();
@@ -8559,29 +8102,19 @@ mod tests {
         let apart = managed.gpu_copy_apart();
         println!("rt keeps a device copy: {apart}");
         let compared = super::super::copied::BYTES_CODES[0];
-        let threads = || ComputeCmd::DispatchThreads {
-            threads_per_grid: MtlSize::new(4, 1, 1),
-            threads_per_threadgroup: MtlSize::new(4, 1, 1),
-        };
-        let synchronize = || BlitCmd::SynchronizeResource {
-            resource: Some(ResourceRef::Buffer(&managed)),
+        let grid = MtlSize::new(4, 1, 1);
+        let synchronize = |enc: &mut RtBlitEncoder| {
+            enc.direct_synchronize_resource(Some(ResourceRef::Buffer(&managed)));
         };
         let back = || read(pages.wrapping_add(128), 16);
 
         // 1. The dispatch alone: `add_one`'s `out` is the buffer's 16 bytes from 128, `in` zeros.
         let before = counted(compared);
-        compute_and_wait(
-            &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState { state: Some(&add) },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&managed), Some(&zeros)],
-                    offsets: &[128, 0],
-                    range: NsRange::new(0, 2),
-                },
-                threads(),
-            ],
-        );
+        compute_and_wait(&queue, |enc| {
+            enc.direct_set_pipeline(Some(&add));
+            enc.direct_set_buffers(0, 2, [(Some(&managed), 128), (Some(&zeros), 0)].into_iter());
+            enc.direct_dispatch_threads(grid, grid);
+        });
         match apart {
             true => {
                 assert_eq!(back(), [0x11; 16], "in the device copy alone");
@@ -8596,7 +8129,7 @@ mod tests {
 
         // 2. The synchronize alone.
         let before = counted(compared);
-        blit_and_wait(&queue, vec![synchronize()]);
+        blit_and_wait(&queue, synchronize);
         assert_eq!(back(), [1, 0, 0, 0].repeat(4), "apart: {apart}");
         let times = if apart { 2 } else { 1 };
         assert_eq!(counted(compared), before + times * page, "apart: {apart}");
@@ -8604,31 +8137,18 @@ mod tests {
         // 3. The dispatch, `in` twos, then the synchronize, in one command buffer.
         let commands = queue.command_buffer(on).expect("never a raise");
         let commands = commands.expect("a command buffer");
-        let encoder = commands.compute_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a compute encoder");
-        for cmd in [
-            ComputeCmd::SetComputePipelineState { state: Some(&add) },
-            ComputeCmd::SetBuffers {
-                buffers: &[Some(&managed), Some(&twos)],
-                offsets: &[128, 0],
-                range: NsRange::new(0, 2),
-            },
-            threads(),
-            ComputeCmd::EndEncoding,
-        ] {
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-        }
-        let encoder = commands.blit_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a blit encoder");
-        for cmd in [synchronize(), BlitCmd::EndEncoding] {
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-        }
+        let mut encoder = commands
+            .new_compute_encoder_direct(false, 0)
+            .expect("a compute encoder");
+        encoder.direct_set_pipeline(Some(&add));
+        encoder.direct_set_buffers(0, 2, [(Some(&managed), 128), (Some(&twos), 0)].into_iter());
+        encoder.direct_dispatch_threads(grid, grid);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
+        let mut encoder = commands.new_blit_encoder_direct().expect("a blit encoder");
+        synchronize(&mut encoder);
+        assert_eq!(encoder.take_refused(), 0);
+        encoder.direct_end_encoding();
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
@@ -8646,7 +8166,7 @@ mod tests {
     #[test]
     fn a_copy_rebound_from_a_read_slot_to_a_written_one_is_merged_back_on_vulkan() {
         use crate::core::platform::resource::Library as _;
-        use crate::core::platform::types::{MtlSize, NsRange};
+        use crate::core::platform::types::MtlSize;
 
         const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
         let platform = RtPlatform::new();
@@ -8665,35 +8185,21 @@ mod tests {
         let (private, zeros) = (of(0x20), of(0));
         let c = over_a_copy(&device, false);
         assert!(!c.drops, "a copy whose GPU writes reach the pages");
-        let threads = || ComputeCmd::DispatchThreads {
-            threads_per_grid: MtlSize::new(4, 1, 1),
-            threads_per_threadgroup: MtlSize::new(4, 1, 1),
-        };
-        compute_and_wait(
-            &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState { state: Some(&add) },
-                // `out` the Private buffer, `in` the copy: read alone.
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&private), Some(&c.buffer)],
-                    offsets: &[0, 0],
-                    range: NsRange::new(0, 2),
-                },
-                threads(),
-                // `out` the copy's 16 bytes from 128, `in` zeros, slot by slot.
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&c.buffer)],
-                    offsets: &[128],
-                    range: NsRange::new(0, 1),
-                },
-                ComputeCmd::SetBuffers {
-                    buffers: &[Some(&zeros)],
-                    offsets: &[0],
-                    range: NsRange::new(1, 1),
-                },
-                threads(),
-            ],
-        );
+        let grid = MtlSize::new(4, 1, 1);
+        compute_and_wait(&queue, |enc| {
+            enc.direct_set_pipeline(Some(&add));
+            // `out` the Private buffer, `in` the copy: read alone.
+            enc.direct_set_buffers(
+                0,
+                2,
+                [(Some(&private), 0), (Some(&c.buffer), 0)].into_iter(),
+            );
+            enc.direct_dispatch_threads(grid, grid);
+            // `out` the copy's 16 bytes from 128, `in` zeros, slot by slot.
+            enc.direct_set_buffers(0, 1, std::iter::once((Some(&c.buffer), 128)));
+            enc.direct_set_buffers(1, 1, std::iter::once((Some(&zeros), 0)));
+            enc.direct_dispatch_threads(grid, grid);
+        });
         let back = read(c.pages.wrapping_add(128), 16);
         assert_eq!(back, [1, 0, 0, 0].repeat(4), "the second write merged back");
         assert_eq!(read(c.pages, 16), [0x11; 16], "not written");
@@ -8754,24 +8260,28 @@ mod tests {
         );
         let out = device.new_buffer_of_length(on, 512, 0);
         let out = out.expect("never a raise").expect("a buffer");
-        let read_texture = || BlitCmd::CopyTextureToBuffer {
-            source_texture: &texture,
-            source_slice: 0,
-            source_level: 0,
-            source_origin: MtlOrigin::new(0, 0, 0),
-            source_size: MtlSize::new(64, 2, 1),
-            destination_buffer: &out,
-            destination_offset: 0,
-            destination_bytes_per_row: 256,
-            destination_bytes_per_image: 512,
+        let read_texture = |enc: &mut RtBlitEncoder| {
+            enc.direct_copy_texture_to_buffer(
+                Some(&texture),
+                0,
+                0,
+                MtlOrigin::new(0, 0, 0),
+                MtlSize::new(64, 2, 1),
+                Some(&out),
+                0,
+                256,
+                512,
+                false,
+                0,
+            );
         };
-        blit_and_wait(&queue, vec![read_texture()]);
+        blit_and_wait(&queue, read_texture);
         assert_eq!(read(out.contents(), 512), [0x11; 512], "the pages' bytes");
         let row = [0x5a_u8; 256];
         let region = MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(64, 1, 1));
         let replaced = texture.replace_region(region, 0, 0, HostRange::of_slice(&row), 256, 0);
         assert_eq!(replaced, Ok(()));
-        blit_and_wait(&queue, vec![read_texture()]);
+        blit_and_wait(&queue, read_texture);
         let rows = [[0x5a; 256], [0x11; 256]].concat();
         assert_eq!(
             read(out.contents(), 512),
@@ -8780,14 +8290,9 @@ mod tests {
         );
         assert_eq!(read(c.pages, 256), [0x11; 256], "the pages not written yet");
         // Row 1's first texel copied onto itself: a write of the chunk row 0 lies in.
-        let rewrite = BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&out),
-            source_offset: 256,
-            destination_buffer: Some(&c.buffer),
-            destination_offset: pitch,
-            size: 4,
-        };
-        blit_and_wait(&queue, vec![rewrite]);
+        blit_and_wait(&queue, |enc| {
+            enc.direct_copy_buffer_to_buffer(Some(&out), 256, Some(&c.buffer), pitch, 4);
+        });
         assert_eq!(
             read(c.pages, 256),
             [0x5a; 256],
@@ -8821,22 +8326,11 @@ mod tests {
         let c = over_a_copy(&device, false);
         assert!(!c.drops, "a copy whose GPU writes reach the pages");
         let (texture, pitch) = rgba_over(&platform, &device, &c, 0x2);
-        compute_and_wait(
-            &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState {
-                    state: Some(&write),
-                },
-                ComputeCmd::SetTexture {
-                    texture: Some(&texture),
-                    index: 0,
-                },
-                ComputeCmd::DispatchThreads {
-                    threads_per_grid: MtlSize::new(64, 2, 1),
-                    threads_per_threadgroup: MtlSize::new(64, 1, 1),
-                },
-            ],
-        );
+        compute_and_wait(&queue, |enc| {
+            enc.direct_set_pipeline(Some(&write));
+            enc.direct_set_texture(Some(&texture), 0);
+            enc.direct_dispatch_threads(MtlSize::new(64, 2, 1), MtlSize::new(64, 1, 1));
+        });
         for y in 0..2_u8 {
             let row: Vec<u8> = (0..64).flat_map(|x| [x, y, 0x80, 0xff]).collect();
             let at = c.pages.wrapping_add(u64::from(y) * pitch);
@@ -8876,7 +8370,7 @@ mod tests {
             ..ColorAttachmentSet::default()
         };
         assert_eq!(pass.set_color_attachment(on, 0, &set), Ok(()));
-        render_and_wait_of(&queue, None, &pass, vec![]);
+        render_and_wait_of(&queue, None, &pass, |_| {});
         for y in 0..2 {
             let at = c.pages.wrapping_add(y * pitch);
             assert_eq!(

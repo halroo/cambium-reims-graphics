@@ -37,14 +37,12 @@ const SET_FUNCTIONS: &str = "setFunctions:withRange:";
 
 /// The page a table's `allocatedSize` counts its words in: the guest's page, which its buffers'
 /// `allocatedSize` counts in (the bundle's `RgfxBuffer.mm`). On the AMD Radeon Pro 5300M and the
-/// Intel UHD Graphics 630, a table of 0, 1 or 3 entries answers 4096 (measured: macOS 26.7.1,
-/// `oracle_fnptr`, docs/graphics-kext/dgpu-oracle.md Q29).
+/// Intel UHD Graphics 630, a table of 0, 1 or 3 entries answers 4096 (measured: macOS 26.7.1).
 pub const PAGE: u64 = 4096;
 
 /// A table's `resourceOptions`: `MTLResourceStorageModeShared` (0) and
 /// `MTLResourceHazardTrackingModeTracked` (512), as rt's words are Shared and a command buffer
-/// that binds a table keeps them. The Intel UHD Graphics 630 and an Apple M3 Max answer 512
-/// (measured: docs/graphics-kext/dgpu-oracle.md Q29).
+/// that binds a table keeps them. The Intel UHD Graphics 630 and an Apple M3 Max answer 512.
 pub const OPTIONS: u64 = 512;
 
 /// `id<MTLFunctionHandle>`: rt's handle of a function a compute pipeline state links.
@@ -86,7 +84,7 @@ impl RtFunctionTable {
 impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
     /// rt's: the device address of the table's words.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || self.rt.gpu_resource_id())
+        self.rt.gpu_resource_id()
     }
 
     /// The bytes of the table's words in whole pages ([`PAGE`]).
@@ -107,26 +105,21 @@ impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
         functions: &[Option<&<RtPlatform as Platform>::FunctionHandle>],
         range: NsRange,
     ) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!(SET_FUNCTIONS, self, functions, range);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            if u64::try_from(functions.len()).ok() != Some(range.length) {
-                let why = "a list of another length than its range";
-                refused_as(SET_FUNCTIONS, RtRefusal::Refused, &why);
-                return Ok(());
-            }
-            // A first entry past rt's 32 bits is past every table, which rt refuses at its word's
-            // maximum.
-            let first = u32::try_from(range.location).unwrap_or(u32::MAX);
-            let words: Vec<Option<rt::FunctionHandle>> = (functions.iter())
-                .map(|function| function.map(|f| f.rt()))
-                .collect();
-            if let Err(error) = self.rt.set_functions(&words, first) {
-                rt_refused(SET_FUNCTIONS, &error);
-            }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        if u64::try_from(functions.len()).ok() != Some(range.length) {
+            let why = "a list of another length than its range";
+            refused_as(SET_FUNCTIONS, RtRefusal::Refused, &why);
+            return Ok(());
+        }
+        // A first entry past rt's 32 bits is past every table, which rt refuses at its word's
+        // maximum.
+        let first = u32::try_from(range.location).unwrap_or(u32::MAX);
+        let words: Vec<Option<rt::FunctionHandle>> = (functions.iter())
+            .map(|function| function.map(|f| f.rt()))
+            .collect();
+        if let Err(error) = self.rt.set_functions(&words, first) {
+            rt_refused(SET_FUNCTIONS, &error);
+        }
+        Ok(())
     }
 }
 
@@ -136,14 +129,13 @@ mod tests {
     use crate::core::num::ToU64 as _;
     use crate::core::platform::Handle as _;
     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
-    use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::{Buffer as _, ComputePipeline as _, Library as _};
     use crate::core::platform::types::{CommandBufferStatus, MtlSize};
     use crate::core::platform::values::FullComputePipelineDesc;
     use crate::core::raise::OnFault;
     use crate::rt_platform::unbuilt::RtRefusal;
-    use crate::rt_platform::{RtBuffer, RtFunction, RtQueue};
+    use crate::rt_platform::{RtBuffer, RtComputeEncoder, RtFunction, RtQueue};
 
     /// `visible_tables.metal`'s functions, compiled by build.rs: `table_kernel`'s thread `i`
     /// writes what entry `which[i]` of the table at buffer 0 answers of `i + 10`, `table_add1`
@@ -186,52 +178,33 @@ mod tests {
         unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<i32>(), THREADS) }.to_vec()
     }
 
-    /// Encodes `cmds` into one compute encoder of a command buffer of `queue` and ends it, runs
+    /// Runs `encode` on one compute encoder of a command buffer of `queue` and ends it, runs
     /// `between`, then commits the command buffer and waits for it: its status then.
     fn run(
         queue: &RtObj<RtQueue>,
-        cmds: Vec<ComputeCmd<'_, RtPlatform>>,
+        encode: impl FnOnce(&mut RtComputeEncoder),
         between: impl FnOnce(),
     ) -> CommandBufferStatus {
         let on = OnFault::Return;
         let made = queue.command_buffer(on).expect("never a raise");
         let made = made.expect("a command buffer");
-        let encoder = made.compute_encoder(on).expect("never a raise");
-        let encoder = encoder.expect("a compute encoder");
-        for cmd in cmds {
-            assert_eq!(
-                encoder
-                    .encode(on, cmd)
-                    .map(crate::core::platform::Encoded::go_on),
-                Ok(())
-            );
-        }
-        assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut encoder = made
+            .new_compute_encoder_direct(false, 0)
+            .expect("a compute encoder");
+        encode(&mut encoder);
+        encoder.direct_end_encoding();
+        assert_eq!(encoder.take_refused(), 0);
         between();
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         made.status()
     }
 
-    /// `buffers`, the entries each thread calls and its output, bound at buffers 1 and 2, then a
-    /// dispatch of [`THREADS`] threads.
-    fn dispatch<'a>(
-        buffers: &'a [Option<&'a RtObj<RtBuffer>>; 2],
-    ) -> [ComputeCmd<'a, RtPlatform>; 2] {
-        [
-            ComputeCmd::SetBuffers {
-                buffers,
-                offsets: &[0, 0],
-                range: NsRange::new(1, 2),
-            },
-            ComputeCmd::DispatchThreads {
-                threads_per_grid: MtlSize::new(THREADS.to_u64(), 1, 1),
-                threads_per_threadgroup: MtlSize::new(THREADS.to_u64(), 1, 1),
-            },
-        ]
+    /// Binds `which` and `out` at buffers 1 and 2, then dispatches [`THREADS`] threads.
+    fn dispatch(encoder: &mut RtComputeEncoder, which: &RtObj<RtBuffer>, out: &RtObj<RtBuffer>) {
+        encoder.direct_set_buffers(1, 2, [(Some(which), 0), (Some(out), 0)].into_iter());
+        let grid = MtlSize::new(THREADS.to_u64(), 1, 1);
+        encoder.direct_dispatch_threads(grid, grid);
     }
 
     /// A compute pipeline state's function handles and visible function tables on rt: a handle of
@@ -335,43 +308,19 @@ mod tests {
             at.copy_from_nonoverlapping(WHICH.as_ptr(), THREADS);
         }
         let outs: Vec<RtObj<RtBuffer>> = (0..4).map(|_| buffer()).collect();
-        let bound: Vec<[Option<&RtObj<RtBuffer>>; 2]> =
-            (outs.iter()).map(|out| [Some(&which), Some(out)]).collect();
-        let [bind0, run0] = dispatch(&bound[0]);
-        let [bind1, run1] = dispatch(&bound[1]);
-        let [bind2, run2] = dispatch(&bound[2]);
-        let [bind3, run3] = dispatch(&bound[3]);
         let status = run(
             &queue,
-            vec![
-                ComputeCmd::SetComputePipelineState {
-                    state: Some(&state),
-                },
-                ComputeCmd::SetVisibleFunctionTable {
-                    function_table: Some(&held),
-                    buffer_index: 0,
-                },
-                bind0,
-                run0,
-                ComputeCmd::SetVisibleFunctionTables {
-                    function_tables: &[Some(&swapped)],
-                    range: NsRange::new(0, 1),
-                },
-                bind1,
-                run1,
-                ComputeCmd::SetVisibleFunctionTable {
-                    function_table: None,
-                    buffer_index: 0,
-                },
-                bind2,
-                run2,
-                ComputeCmd::SetVisibleFunctionTables {
-                    function_tables: &[Some(&late)],
-                    range: NsRange::new(0, 1),
-                },
-                bind3,
-                run3,
-            ],
+            |encoder| {
+                encoder.direct_set_pipeline(Some(&state));
+                encoder.direct_set_visible_function_table(Some(&held), 0);
+                dispatch(encoder, &which, &outs[0]);
+                encoder.direct_set_visible_function_tables(0, 1, std::iter::once(Some(&swapped)));
+                dispatch(encoder, &which, &outs[1]);
+                encoder.direct_set_visible_function_table(None, 0);
+                dispatch(encoder, &which, &outs[2]);
+                encoder.direct_set_visible_function_tables(0, 1, std::iter::once(Some(&late)));
+                dispatch(encoder, &which, &outs[3]);
+            },
             || set(&late, &[Some(&h_mul)], 1),
         );
         assert_eq!(status, CommandBufferStatus::COMPLETED);

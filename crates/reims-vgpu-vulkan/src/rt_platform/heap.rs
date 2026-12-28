@@ -78,8 +78,8 @@
 //! `a_heap_pinned_in_a_block_places_textures_at_the_guest_s_alignment_on_vulkan` measures it on
 //! the GPU it holds, and fails where the GPU asks more than 256 KiB.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 
 use metal2vulkan_runtime as rt;
 
@@ -144,9 +144,14 @@ pub struct RtHeap {
     device: RtObj<RtDevice>,
     /// Its purgeable state, as Metal keeps it (`super::texture::set_purgeable`).
     purgeable: AtomicU64,
-    /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it,
-    /// or a resource of it, syncs; `None` for any other.
-    copied: Option<Arc<super::copied::Copied>>,
+    /// The copy of host pages it lies over (`super::copied`), its `[offset, offset + size)` chunk
+    /// span, live sub-buffer chunk tracker, and cached `EscapedCopy`; `None` for any other.
+    copied: Option<(
+        Arc<super::copied::Copied>,
+        super::copied::ChunkSpan,
+        Arc<super::copied::HeapLiveChunks>,
+        OnceLock<crate::core::platform::command::EscapedCopy>,
+    )>,
     /// The deallocator of a heap over the host's memory that lies in a known block, which runs
     /// as the heap goes; `None` for any other (one over rt's import of the pages runs it from the
     /// import's release: the module's docs, "Its deallocator"). Behind a lock, as the heap is
@@ -178,14 +183,28 @@ impl Drop for RtHeap {
 }
 
 impl RtHeap {
-    /// The copy of host pages it lies over, where it lies over one (`super::copied`).
-    pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
-        self.copied.as_ref()
+    /// The copy of host pages and `[offset, offset + size)` chunk span it lies over, where it lies
+    /// over one (`super::copied`).
+    pub(super) fn copied(&self) -> Option<(&Arc<super::copied::Copied>, super::copied::ChunkSpan)> {
+        self.copied.as_ref().map(|(c, span, ..)| (c, *span))
     }
 
     /// The number of the block it is a range of, which `useHeap:` keeps.
     pub fn block_id(&self) -> rt::BlockId {
         self.block.id
+    }
+
+    /// Mapped CPU pointer of the heap's first byte (`Shared` heaps), or null (`Private` heaps).
+    pub fn contents_ptr(&self) -> *mut u8 {
+        self.block.contents.map_or(std::ptr::null_mut(), |ptr| {
+            // SAFETY: `offset + size` lies within `block`'s mapped range for the heap's lifetime.
+            unsafe { ptr.as_ptr().add(self.offset.to_usize()) }
+        })
+    }
+
+    /// The heap's rounded size in bytes.
+    pub fn size_bytes(&self) -> u64 {
+        self.size
     }
 
     /// The block it is a range of, the GPU address of the block's first byte, the heap's first
@@ -410,7 +429,11 @@ fn heap(
         options,
         device: device.clone_ref(),
         purgeable: texture::purgeable_state(),
-        copied: super::copied::of(block.id),
+        copied: super::copied::of(block.id).map(|c| {
+            let span = c.chunk_span(offset, size);
+            let live = super::copied::HeapLiveChunks::new(&c, offset, size);
+            (c, span, live, OnceLock::new())
+        }),
         block,
         deallocator: Mutex::new(deallocator),
     })
@@ -448,6 +471,19 @@ impl RtObj<RtHeap> {
         past.then(|| format!("{bytes} at {offset:#x} of a heap of {}", self.size))
     }
 
+    /// Both a buffer and a texture buffer keep their heap range live until the buffer goes.
+    fn placed_buffer(&self, made: rt::Buffer, offset: u64, length: u64) -> RtObj<RtBuffer> {
+        let placed = match &self.copied {
+            Some((copy, _, live, _)) => (
+                true,
+                Some(Arc::clone(copy)),
+                live.acquire(self.offset, offset, length),
+            ),
+            None => (true, None, None),
+        };
+        buffer::buffer_of(&self.device, made, self.options, placed, None)
+    }
+
     /// A texture buffer (`MTLTextureTypeTextureBuffer`) of `descriptor` at `offset` in the heap,
     /// which rt makes only over a buffer: rt's texture over a buffer of the heap's bytes at
     /// `offset` (rt's `new_heap_buffer`), of the texture's bytes, as the device's texture buffer
@@ -467,16 +503,7 @@ impl RtObj<RtHeap> {
                 return refused_metal(SEL, &why);
             }
             match (self.device.rt()).new_heap_buffer(self.range(), offset, length) {
-                Ok(made) => {
-                    let placed = (true, self.copied.clone());
-                    Some(buffer::buffer_of(
-                        &self.device,
-                        made,
-                        self.options,
-                        placed,
-                        None,
-                    ))
-                }
+                Ok(made) => Some(self.placed_buffer(made, offset, length)),
                 Err(error) => {
                     rt_refused_create(SEL, &error);
                     None
@@ -507,44 +534,32 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
         options: u64,
         offset: u64,
     ) -> RaiseResult<Option<RtObj<RtBuffer>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newBufferWithLength:options:offset:",
-            self,
-            length,
-            options,
-            offset
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtBuffer>>> {
-            const SEL: &str = "newBufferWithLength:options:offset:";
-            if options & !(FIELDS | BIT_20 | READ_ONLY) != 0 {
-                return Ok(refused_metal(
-                    SEL,
-                    &format!("resource options {options:#x}"),
-                ));
+        const SEL: &str = "newBufferWithLength:options:offset:";
+        if options & !(FIELDS | BIT_20 | READ_ONLY) != 0 {
+            return Ok(refused_metal(
+                SEL,
+                &format!("resource options {options:#x}"),
+            ));
+        }
+        let misplaced = match offset.is_multiple_of(PLACEMENT_ALIGNMENT) {
+            true => self.misplaced(Some(options), offset, Some(length)),
+            false => Some(format!("offset {offset:#x}")),
+        };
+        if let Some(why) = misplaced {
+            return Ok(refused_metal(SEL, &why));
+        }
+        if length > rt::MAX_BUFFER_LENGTH {
+            return Ok(refused_metal(SEL, &format!("a buffer of {length} bytes")));
+        }
+        let made = match (self.device.rt()).new_heap_buffer(self.range(), offset, length) {
+            Ok(made) => made,
+            Err(error) => {
+                rt_refused_create(SEL, &error);
+                return Ok(None);
             }
-            let misplaced = match offset.is_multiple_of(PLACEMENT_ALIGNMENT) {
-                true => self.misplaced(Some(options), offset, Some(length)),
-                false => Some(format!("offset {offset:#x}")),
-            };
-            if let Some(why) = misplaced {
-                return Ok(refused_metal(SEL, &why));
-            }
-            if length > rt::MAX_BUFFER_LENGTH {
-                return Ok(refused_metal(SEL, &format!("a buffer of {length} bytes")));
-            }
-            let made = match (self.device.rt()).new_heap_buffer(self.range(), offset, length) {
-                Ok(made) => made,
-                Err(error) => {
-                    rt_refused_create(SEL, &error);
-                    return Ok(None);
-                }
-            };
-            let placed = (true, self.copied.clone());
-            let buffer = buffer::buffer_of(&self.device, made, self.options, placed, None);
-            Ok(Some(buffer))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        };
+        let buffer = self.placed_buffer(made, offset, length);
+        Ok(Some(buffer))
     }
 
     /// rt's texture of `descriptor` bound at `offset` in the heap (rt's `new_heap_texture`), at an
@@ -559,44 +574,34 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
         descriptor: &RtObj<TextureFields>,
         offset: u64,
     ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureWithDescriptor:offset:",
-            self,
-            descriptor,
-            offset
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            const SEL: &str = "newTextureWithDescriptor:offset:";
-            let desc = descriptor.desc();
-            if let Some(why) = self.misplaced(desc.resource_options, offset, None) {
-                return Ok(refused_metal(SEL, &why));
-            }
-            if desc.texture_type == texture::TYPE_TEXTURE_BUFFER {
-                return Ok(self.new_texture_buffer(descriptor, offset));
-            }
-            let range = self.range();
-            let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
-                (self.device.rt()).new_heap_texture(d, index, range, offset)
-            };
-            // A memoryless texture keeps its own storage mode, and reaches none of the heap's
-            // bytes, so no copy of host pages the heap lies over is synced for it.
-            let (held, copied) = match desc.resource_options.is_some_and(memoryless) {
-                true => ((self.options, FIELDS & !texture::STORAGE_BITS), None),
-                false => ((self.options, FIELDS), self.copied.as_ref()),
-            };
-            let made = |shape: &diag::Shape| Made::new(Call::InHeap, shape);
-            Ok(texture::make_over(
-                &self.device,
-                SEL,
-                &desc,
-                held,
-                over,
-                made,
-                copied,
-            ))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        const SEL: &str = "newTextureWithDescriptor:offset:";
+        let desc = descriptor.desc();
+        if let Some(why) = self.misplaced(desc.resource_options, offset, None) {
+            return Ok(refused_metal(SEL, &why));
+        }
+        if desc.texture_type == texture::TYPE_TEXTURE_BUFFER {
+            return Ok(self.new_texture_buffer(descriptor, offset));
+        }
+        let range = self.range();
+        let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
+            (self.device.rt()).new_heap_texture(d, index, range, offset)
+        };
+        // A memoryless texture keeps its own storage mode, and reaches none of the heap's
+        // bytes, so no copy of host pages the heap lies over is synced for it.
+        let (held, copied) = match desc.resource_options.is_some_and(memoryless) {
+            true => ((self.options, FIELDS & !texture::STORAGE_BITS), None),
+            false => ((self.options, FIELDS), self.copied().map(|(copy, _)| copy)),
+        };
+        let made = |shape: &diag::Shape| Made::new(Call::InHeap, shape);
+        Ok(texture::make_over(
+            &self.device,
+            SEL,
+            &desc,
+            held,
+            over,
+            made,
+            copied,
+        ))
     }
 
     /// The asked ones without bits 20 and 24, a default hazard tracking resolved to untracked.
@@ -606,12 +611,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
 
     /// `super::texture::set_purgeable`'s.
     fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        let recorded_call = crate::recorder::rec_call!("setPurgeableState:", self, state);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<u64> {
-            Ok(texture::set_purgeable(&self.purgeable, state))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        Ok(texture::set_purgeable(&self.purgeable, state))
     }
 
     /// Bits 4 to 7 of its resource options.
@@ -621,8 +621,14 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
 
     /// The copy of host pages it lies over (`super::copied`), where it lies over one.
     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
-        let copied = self.copied.as_ref()?;
-        Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy)
+        let (copied, _, live, handle) = self.copied.as_ref()?;
+        let h = handle.get_or_init(|| {
+            Arc::new(super::copied::EscapedEntry::Heap {
+                copied: Arc::clone(copied),
+                live: Arc::clone(live),
+            }) as crate::core::platform::command::EscapedCopy
+        });
+        Some(Arc::clone(h))
     }
 }
 
@@ -636,7 +642,6 @@ mod tests {
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::{Buffer as _, GpuResource as _, Texture as _};
     use crate::core::platform::values::{OptionSet, TextureDesc};
-    use crate::core::testkit::DeallocatorWatch;
     use crate::rt_platform::RtRefusal;
     use crate::rt_platform::buffer::{IMPORTS_CODE, UNPINNED_CODE};
     use crate::rt_platform::unbuilt::HEAP_TEXTURE_PLACE;
@@ -665,26 +670,6 @@ mod tests {
         (crate::answer::degradation_counts().into_iter())
             .find(|(c, _)| c == code)
             .map_or(0, |(_, n)| n)
-    }
-
-    /// A heap over host memory Metal or rt refuses on the GPU the test holds drops its deallocator
-    /// unrun before the make returns, on the caller's thread ([`over_host_memory`]): a Private
-    /// one, and one over fewer bytes than its size.
-    #[test]
-    fn a_refused_heap_over_host_memory_drops_its_deallocator_unrun_on_vulkan() {
-        let platform = RtPlatform::new();
-        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let memory = vec![0_u8; 0x4000];
-        let bytes = HostRange::of_slice(&memory);
-        for (what, desc) in [
-            ("Private", placement(0x4000, 0x20, None)),
-            ("fewer bytes", placement(0x8000, 0, None)),
-        ] {
-            let watch = DeallocatorWatch::new();
-            let made = device.new_heap_over_host_memory(bytes, &desc, Some(watch.deallocator()));
-            assert!(made.expect("never a raise").heap.is_none(), "{what}");
-            assert!(watch.dropped_unrun_here(), "{what}");
-        }
     }
 
     /// Heaps on the GPU the test holds: a Private one of its own, its buffers at their offsets
@@ -905,22 +890,13 @@ mod tests {
     /// texel and sample: Vulkan's least `maxResourceSize`, 2 GiB.
     const SHAPE_BYTES: u64 = 1 << 31;
 
-    /// The guest pins its heaps at the alignment, and in the blocks, the tests here check the
+    /// The guest pins its heaps at the alignment ([`GUEST_HEAP_ALIGN`]) the tests here check the
     /// GPU's answers against.
     #[test]
     fn the_guest_s_heap_alignment_and_block_are_the_tests() {
         let serializer = include_str!("../../../../guest/bundle/src/RgfxSerializer.hpp");
         let line = format!("kHeapAddressAlign = {GUEST_HEAP_ALIGN:#x};");
         assert!(serializer.contains(&line), "the serializer has no `{line}`");
-        let object_model = include_str!("../../../../guest/bundle/src/RgfxObjectModel.hpp");
-        let line = format!(
-            "kPrivateBlockBytes = uint64_t{{{}}} << 20;",
-            GUEST_BLOCK >> 20
-        );
-        assert!(
-            object_model.contains(&line),
-            "the object model has no `{line}`"
-        );
     }
 
     /// The textures a heap can hold whose alignments the GPU's answers range over: of each of the

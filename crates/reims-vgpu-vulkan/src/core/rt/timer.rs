@@ -178,9 +178,30 @@ mod tests {
     use crate::core::rt::queue::current_label;
     use crate::core::rt::thread::is_our_thread;
     use crate::core::sync::test_clock::ManualClock;
-    use crate::core::testkit::threads::FakeThreads;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
+
+    #[derive(Clone)]
+    struct ClockThreads(Arc<dyn TimerClock>);
+
+    impl Threads for ClockThreads {
+        fn spawn(&self, name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
+            let _ = std::thread::Builder::new()
+                .name(name.into())
+                .stack_size(stack_size)
+                .spawn(body);
+        }
+        fn spawn_worker(&self, label: &'static str, body: Box<dyn FnOnce() + Send>) {
+            self.spawn(label, crate::core::rt::queue::WORKER_STACK, body);
+        }
+        fn give_walk_hints(&self) {}
+        fn handle(&self) -> Arc<dyn Threads> {
+            Arc::new(self.clone())
+        }
+        fn timer_clock(&self) -> Option<Arc<dyn TimerClock>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -196,7 +217,7 @@ mod tests {
 
     /// A queue whose timers wait on `clock`.
     fn queue_on(clock: &Arc<ManualClock>) -> SerialQueue {
-        let threads = FakeThreads::with_clock(Arc::clone(clock) as Arc<dyn TimerClock>);
+        let threads = ClockThreads(Arc::clone(clock) as Arc<dyn TimerClock>);
         SerialQueue::new(&threads as &dyn Threads, "reims-vgpu.efi-present")
     }
 

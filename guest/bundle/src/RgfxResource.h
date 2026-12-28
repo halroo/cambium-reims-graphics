@@ -32,6 +32,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "RgfxFlight.hpp"
 #include "RgfxObjectModel.hpp" // RgfxObjId
 
 #ifdef __cplusplus
@@ -70,12 +71,16 @@ NS_ASSUME_NONNULL_BEGIN
 	// and for a texture or view over one whose note is yet to go, cleared once the buffer's note
 	// is posted, and never set again. Read and written by atomic builtins.
 	uint8_t _rgfxEscape;
+	// Non-zero for resource wrappers implementing RGFX_RESOURCE_SPI (buffers, textures, ICBs,
+	// visible function tables) whose `_rgfxInFlightAt` counter answers `isComplete` and
+	// `waitUntilComplete`; 0 for immutable state/pipeline/sync wrappers.
+	uint8_t _rgfxTracksInFlight;
 	// The command buffers in flight that name the object's memory: submitted and not yet
 	// complete (RgfxInFlightBegin, RgfxInFlightEnd), counted where `_rgfxInFlightAt` points: at
 	// `_rgfxInFlight`, or at the count of the object whose memory it lies over (a view's texture,
 	// a texture's buffer), which it holds. Read and written by atomic builtins.
-	uint32_t _rgfxInFlight;
-	uint32_t *_Nonnull _rgfxInFlightAt;
+	RgfxFlightSlot _rgfxInFlight;
+	RgfxFlightSlot *_Nonnull _rgfxInFlightAt;
 }
 
 /// The object's guest-picked id (0 names no object).
@@ -223,16 +228,16 @@ inline void RgfxEscapes(__unsafe_unretained RgfxResource *_Nonnull r, uint32_t k
 /// Whether `a`'s memory meets `b`'s: both lie in one heap over byte ranges that meet.
 BOOL RgfxResourcesAlias(RgfxResource *a, id _Nullable b);
 
-/// Counts `r`'s memory in flight in one more command buffer, as the buffer is submitted.
-inline void RgfxInFlightBegin(__unsafe_unretained RgfxResource *r)
+/// Count a use of the underlying memory when the command buffer is submitted.
+inline void RgfxInFlightBegin(std::atomic<uint32_t> &count)
 {
-	__atomic_fetch_add(r->_rgfxInFlightAt, 1u, __ATOMIC_SEQ_CST);
+	count.fetch_add(1);
 }
 
-/// Counts `r`'s memory out of one command buffer, as the buffer's results land where the CPU
+/// Count a use out of flight as the buffer's results land where the CPU
 /// sees them, and wakes the threads waiting for it (RgfxResourceWaitUntilComplete) where none
 /// is left.
-void RgfxInFlightEnd(__unsafe_unretained RgfxResource *r);
+void RgfxInFlightEnd(std::atomic<uint32_t> &count);
 
 /// The resource SPI's isComplete and isWriteComplete (RGFX_RESOURCE_SPI): whether no command
 /// buffer that names `r`'s memory is in flight.

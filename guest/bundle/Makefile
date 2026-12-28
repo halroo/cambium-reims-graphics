@@ -1,88 +1,13 @@
-# The reims-graphics guest Metal-plugin bundle: the serialiser core and the Metal
-# shell that drives it.
+# The reims-graphics Metal GPUBundle (`reims-graphics.bundle`): direct dual-ABI C++ core and
+# Objective-C++ `IOGPUMetalDevice` / `MTLDevice` wrapper classes.
 #
-# The serialiser core (src/Rgfx{ObjectModel,Caps,RingWriter,Serializer,Encoder,
-# WireLayout}.* and the rest of CORE_SRCS) is our own code, depends only on the
-# committed wire header (and CommonCrypto, for a library's key), needs no Apple
-# Metal SPI, and builds for the guest's arch (x86_64).
-#
-# The Metal shell is the ObjC++ layer Apple's Metal loads as the guest's MTLDevice:
-#   - the NSObject-based object wrappers (src/RgfxResource.*, src/RgfxBuffer.*, and
-#     the resource/pipeline/… wrappers the later slices add) subclass only NSObject,
-#     so they instantiate and are unit-tested on the Mac; and
-#   - the device shell (src/RgfxMetalDevice.*) subclasses an Apple-private class
-#     whose symbols resolve only at load time in the guest, so it is COMPILED into
-#     the bundle but excluded from the user-space unit test.
-#
-#   make            build the serialiser objects (x86_64, the guest's arch)
-#   make test       build + run the checks: the serialiser check (x86_64, under
-#                   Rosetta), the AIR argument reader's check (x86_64, under Rosetta,
-#                   over .metallibs built from tests/air_arguments.metal,
-#                   tests/air_arguments_old.metal and tests/air_arguments_11.metal, the module
-#                   of every function of the first, and the repo's committed metallibs), the
-#                   Metal-shell wrapper/routing check (x86_64, under Rosetta; the
-#                   device shell is not in its binary), and the device's base-class
-#                   check (x86_64, under Rosetta), which loads the bundle
-#                   (tests/inherited_tests.mm), the protocol members' check against
-#                   their register (x86_64, under Rosetta, which loads the bundle:
-#                   tests/protocol_members_tests.mm, tests/protocol_members.txt,
-#                   tests/protocol_members_releases.txt), and the
-#                   video driver's H.264 and HEVC parameter-set checks and its entry
-#                   points' check (x86_64, under Rosetta, tests/video_h264_tests.cpp,
-#                   tests/video_h265_tests.cpp, tests/video_driver_tests.cpp), and that the bundle
-#                   parks no object in its caller's autorelease pool to read a pointer into it
-#                   (tests/bundle_autorelease_check.py, over the built bundle) nor through an
-#                   out-parameter that names no ownership (the same, over src), and that each
-#                   device makes one copy reserve, once, as it starts (tests/copy_reserve_check.py).
-#                   With ARCH=arm64 the arch's checks run natively instead, over the
-#                   arm64 bundle, as `make -C .. test` runs them on an Apple-silicon Mac
-#                   in BUILD=build/arm64.
+#   make            build the C++ core objects (x86_64)
+#   make test       build + run bundle checks (AIR argument reader, base-class check,
+#                   protocol members check, and static bundle checks)
 #   make autorelease-check
-#                   that last check alone, over the bundle built for ARCH (arm64e among them).
-#   make bundle     compile + bundle-link the whole x86_64 loadable bundle, device
-#                   shell included (links clean with -undefined dynamic_lookup; it
-#                   only needs to COMPILE off the guest, not run).
-#   make sweep      the guest's correctness sweep of the system frameworks on the device
-#                   (tools/sweep), build/sweep-x86_64; ARCH=arm64 for an Apple-silicon Mac.
-#   make pipelines  shader and pipeline costs (tools/pipelines), build/pipelines-x86_64 and
-#                   build/pipelines-metallibs/; ARCH=arm64 for an Apple-silicon Mac.
-#   make bench      the GPU benchmark (tools/bench), build/bench-x86_64; ARCH=arm64 for an
-#                   Apple-silicon Mac.
-#   make res        what resources cost (tools/res), build/res-x86_64; ARCH=arm64 likewise.
-#   make submit-probe
-#                   a command buffer's fixed cost and latency (tools/submit_probe.m),
-#                   build/submit_probe-x86_64; ARCH=arm64 likewise.
-#   make upload-probe
-#                   what the CPU's uploads into Managed resources cost at WindowServer's shapes
-#                   (tools/upload_probe.m), build/upload_probe-x86_64; ARCH=arm64 likewise.
-#   make managed-loop
-#                   Managed textures made and freed on a thread with no autorelease pool
-#                   (tools/managed_loop.mm), build/managed_loop-x86_64; ARCH=arm64 likewise.
-#   make refused-probe
-#                   what a command buffer that names a buffer the host refused answers, and its
-#                   event's waiter (tools/refused_probe.mm), build/refused_probe-x86_64; ARCH=arm64
-#                   likewise.
-#   make shtex-probe
-#                   a texture shared across processes, drawn in one and read in another
-#                   (tools/shtex_probe.m), build/shtex_probe-x86_64; ARCH=arm64 likewise.
-#   make icb-probe  what the CPU's encodes into indirect command buffers and its writes into
-#                   IOSurfaces cost (tools/icb_probe.m), build/icb_probe-x86_64; ARCH=arm64 likewise.
-#   make encode-probe
-#                   what the hot encoder calls cost the calling thread, in ns a call
-#                   (tools/encode_probe.m), build/encode_probe-x86_64; ARCH=arm64 likewise.
-#   make reflection-check
-#                   the stitchable functions' reflection the bundle builds against Metal's own,
-#                   build/reflection_check-x86_64 (ARCH=arm64 likewise) over
-#                   build/air_arguments.metallib.
-#   make pipeline-reflection-check
-#                   pipelines' reflection the bundle builds against Metal's own,
-#                   build/pipeline_reflection_check-x86_64 (ARCH=arm64 likewise) over
-#                   build/oracle_reflection.metallib (and its c_atomic_texture case over
-#                   build/oracle_reflection_31.metallib).
-#   make peer-test-build, make peer-test
-#                   the wire round trip of the bundle's ring code against the host's library
-#                   (tests/peer_tests.mm; native arch, this Mac's GPU, never in `make test`):
-#                   build, then run holding the GPU lock. DIST names `cargo xtask dist`'s tree.
+#                   static autorelease-pointer check over the built bundle
+#   make bundle     compile + bundle-link the x86_64 loadable bundle (`build/reims-graphics.bundle`)
+#   make package    package and ad-hoc sign `reims-graphics.bundle`
 #   make clean      remove build/
 #
 # Everything lands in build/, never committed.
@@ -95,6 +20,7 @@ SDK     ?= $(shell xcrun --sdk macosx --show-sdk-path)
 ARCH    ?= x86_64
 NATIVE  ?= $(shell uname -m)
 WIRE     = ../../crates/reims-vgpu-graphics/include
+UNIXFFI  = ../../crates/reims-unixlib/include
 BUILD    = build
 
 CXX      = xcrun clang++
@@ -107,7 +33,7 @@ CXX      = xcrun clang++
 # -mmacosx-version-min later on its line overrides it.
 CXXFLAGS = -isysroot $(SDK) -mmacosx-version-min=11.0 -std=c++17 -Os \
 	-Wall -Wextra -Werror -Wno-unused-parameter \
-	-I src -I $(WIRE)
+	-I src -I $(WIRE) -I $(UNIXFFI)
 
 # ObjC++ (.mm) also needs ARC and three warning suppressions (unguarded-availability-new:
 # we target the running OS's SPI; deprecated-declarations: the device protocol has members
@@ -145,23 +71,19 @@ FRAMEWORKS  = -framework Metal -framework Foundation -framework IOKit -framework
 # the flat namespace), so the class never realises and MTLCopyAllDevices=0.
 PRIVFW      = -F $(SDK)/System/Library/PrivateFrameworks -framework IOGPU
 
-HEADERS      = $(wildcard src/*.hpp) $(wildcard src/*.h) ../kext/src/RgfxUserClientABI.hpp \
-               ../kext/src/RgfxSurfaceRefill.hpp ../kext/src/RgfxDeviceName.hpp
+HEADERS      = $(wildcard src/*.hpp) $(wildcard src/*.h) $(UNIXFFI)/m2v_unix_ffi.h
 TESTHEADERS  = $(wildcard tests/*.hpp)
 
-# Serialiser core (C++).
-CORE_SRCS = src/RgfxObjectModel.cpp src/RgfxCaps.cpp src/RgfxRingWriter.cpp \
-	src/RgfxSerializer.cpp src/RgfxEncoder.cpp src/RgfxWireLayout.cpp \
-	src/RgfxRegion.cpp src/RgfxReplyReader.cpp src/RgfxLibraryKey.cpp \
-	src/RgfxCompletionThread.cpp src/RgfxFunctionConstants.cpp \
-	src/RgfxBinaryArchiveFile.cpp src/RgfxAirArguments.cpp src/RgfxKnownPipelines.cpp \
-	src/RgfxSlabs.cpp src/RgfxIcbSlotTable.cpp \
-	src/RgfxLibraryStream.cpp src/RgfxMetallibWriter.cpp src/RgfxGLLowering.cpp \
-	src/RgfxClMode.cpp src/RgfxLog.cpp src/RgfxFilePages.cpp src/RgfxMemoryShadow.cpp src/RgfxFiles.cpp
+# Direct dual-ABI core (C++).
+CORE_SRCS = src/RgfxCaps.cpp src/RgfxUnixRuntime.cpp \
+	src/RgfxSerializer.cpp src/RgfxEncoder.cpp \
+	src/RgfxLibraryKey.cpp \
+	src/RgfxFunctionConstants.cpp \
+	src/RgfxBinaryArchiveFile.cpp src/RgfxAirArguments.cpp \
+	src/RgfxSlabs.cpp \
+	src/RgfxMetallibWriter.cpp src/RgfxGLLowering.cpp \
+	src/RgfxClMode.cpp src/RgfxLog.cpp src/RgfxFiles.cpp
 
-# The video driver AppleGVA loads from this bundle (C++, src/RgfxVideoDriver.cpp): bundle only.
-VIDEO_SRCS = src/RgfxVideoDriver.cpp src/RgfxVideoH264.cpp src/RgfxVideoH265.cpp
-VIDEO_OBJ_ARCH = $(VIDEO_SRCS:src/%.cpp=$(BUILD)/obj/$(ARCH)/core/%.o)
 # The whole Metal shell (ObjC++): wrappers + the device. Goes in the bundle. Globbed
 # so each later slice's wrappers + category are picked up with no Makefile edit.
 SHELL_SRCS = $(wildcard src/*.mm)
@@ -178,15 +100,11 @@ WRAP_OBJ_ARCH  = $(WRAP_SRCS:src/%.mm=$(BUILD)/obj/$(ARCH)/shell/%.o)
 CORE_OBJ_NAT   = $(CORE_SRCS:src/%.cpp=$(BUILD)/obj/$(NATIVE)/core/%.o)
 WRAP_OBJ_NAT   = $(WRAP_SRCS:src/%.mm=$(BUILD)/obj/$(NATIVE)/shell/%.o)
 
-SER_TESTBIN   = $(BUILD)/serializer_tests
 AIR_TESTBIN   = $(BUILD)/air_arguments_test
-SHELL_TESTBIN = $(BUILD)/shell_tests
 INHERIT_TESTBIN = $(BUILD)/inherited_tests
 MEMBERS_TESTBIN = $(BUILD)/protocol_members_tests
-VIDEO_TESTBIN = $(BUILD)/video_h264_tests
-VIDEO_H265_TESTBIN = $(BUILD)/video_h265_tests
-VIDEO_DRIVER_TESTBIN = $(BUILD)/video_driver_tests
 BUNDLEBIN     = $(BUILD)/reims-graphics.bundle
+COMPILERBIN   = $(BUILD)/reims-mtl-compiler
 
 all: $(CORE_OBJ_ARCH)
 
@@ -211,84 +129,6 @@ $(BUILD)/obj/$(NATIVE)/shell/%.o: src/%.mm $(HEADERS) $(WIRE)/reims_graphics_wir
 # The device's files keep the protocol diagnostics quiet (above).
 $(patsubst src/%.mm,$(BUILD)/obj/$(ARCH)/shell/%.o,$(wildcard src/RgfxMetalDevice*.mm)): \
 	PROTOCOL_FLAGS = $(PROTOCOL_QUIET)
-
-# --- the serialiser check (x86_64, Rosetta) ----------------------------------
-
-$(SER_TESTBIN): $(CORE_OBJ_ARCH) tests/serializer_tests.cpp tests/slab_tests.cpp \
-	tests/library_stream_tests.cpp tests/function_constants_tests.cpp $(HEADERS) $(TESTHEADERS) \
-	Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) -I tests $(CORE_OBJ_ARCH) tests/serializer_tests.cpp \
-		tests/slab_tests.cpp tests/library_stream_tests.cpp tests/function_constants_tests.cpp -o $@
-
-# --- the Metal-shell wrapper/routing check (x86_64, Rosetta) -----------------
-# The NSObject wrappers + serialiser core + the routing test; no device shell. Built from the
-# bundle's own objects for ARCH and run under `arch -$(ARCH)`, as the other checks, so its x86_64
-# branches run on an Apple-silicon Mac too, and its arm64 ones in the arm64 pass.
-
-SHELL_TESTSRCS = tests/shell_tests.mm tests/protocol_tests.mm tests/archive_tests.mm \
-	tests/resource_tests.mm tests/queue_tests.mm \
-	tests/create_tests.mm tests/known_pipeline_tests.mm tests/icb_tests.mm tests/gl_tests.mm \
-	tests/gl_store_tests.mm tests/cl_mode_tests.mm tests/residency_tests.mm tests/files_tests.mm \
-	tests/pool_less_tests.mm
-
-$(SHELL_TESTBIN): $(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) $(SHELL_TESTSRCS) $(HEADERS) $(TESTHEADERS) Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_QUIET) -I tests \
-		$(CORE_OBJ_ARCH) $(WRAP_OBJ_ARCH) $(SHELL_TESTSRCS) $(FRAMEWORKS) -framework CoreVideo -o $@
-
-# A Core Image kernel library, compiled from tests/ci_kernel.metal for the shell tests' extern
-# functions; built here, never committed. Built for macOS 14 and Metal 3.1: a guest's Metal on
-# macOS 26 refuses the macOS 27 SDK's default language version and deployment target.
-CI_KERNEL = $(BUILD)/ci_kernel.metallib
-
-$(CI_KERNEL): tests/ci_kernel.metal Makefile
-	@mkdir -p $(@D)
-	xcrun -sdk macosx metal -c -fcikernel -std=metal3.1 -mmacosx-version-min=14.0 \
-		tests/ci_kernel.metal -o $(BUILD)/ci_kernel.air
-	xcrun -sdk macosx metallib -cikernel $(BUILD)/ci_kernel.air -o $@
-
-# The stitchable functions of tests/stitchable.metal, for the shell tests' stitched library.
-STITCHABLE = $(BUILD)/stitchable.metallib
-
-$(STITCHABLE): tests/stitchable.metal Makefile
-	@mkdir -p $(@D)
-	xcrun -sdk macosx metal -c -std=metal3.1 -mmacosx-version-min=14.0 tests/stitchable.metal \
-		-o $(BUILD)/stitchable.air
-	xcrun -sdk macosx metallib $(BUILD)/stitchable.air -o $@
-
-# The stitchable functions of tests/stitch_constants.metal, specialised by constant values before
-# the shell tests stitch them.
-STITCH_CONSTANTS = $(BUILD)/stitch_constants.metallib
-
-$(STITCH_CONSTANTS): tests/stitch_constants.metal Makefile
-	@mkdir -p $(@D)
-	xcrun -sdk macosx metal -c -std=metal3.1 -mmacosx-version-min=14.0 tests/stitch_constants.metal \
-		-o $(BUILD)/stitch_constants.air
-	xcrun -sdk macosx metallib $(BUILD)/stitch_constants.air -o $@
-
-# A committed .metallib of our own (tests/shaders), which the shell tests read at URLs of each form
-# as the device's newLibraryWithURL:error: reads them.
-LIBRARY_FILE = ../../tests/shaders/compute_add.metallib
-
-# The post-tessellation vertex functions of tests/patch.metal, for the shell tests' patch answers.
-PATCH_LIB = $(BUILD)/patch.metallib
-
-$(PATCH_LIB): tests/patch.metal Makefile
-	@mkdir -p $(@D)
-	xcrun -sdk macosx metal -c -std=metal3.1 -mmacosx-version-min=14.0 tests/patch.metal \
-		-o $(BUILD)/patch.air
-	xcrun -sdk macosx metallib $(BUILD)/patch.air -o $@
-
-# The [[stage_in]] kernels of tests/stage_in_oracle.metal, against which the shell tests run a GL
-# kernel made one under a stage input descriptor on this Mac's GPU.
-STAGE_IN_ORACLE_LIB = $(BUILD)/stage_in_oracle.metallib
-
-$(STAGE_IN_ORACLE_LIB): tests/stage_in_oracle.metal Makefile
-	@mkdir -p $(@D)
-	xcrun -sdk macosx metal -c -std=metal3.1 -mmacosx-version-min=14.0 tests/stage_in_oracle.metal \
-		-o $(BUILD)/stage_in_oracle.air
-	xcrun -sdk macosx metallib $(BUILD)/stage_in_oracle.air -o $@
 
 # --- the AIR argument reader's check (x86_64, Rosetta) ------------------------
 # The reader (src/RgfxAirArguments.*) over a .metallib Apple's Metal compiler builds here from
@@ -436,94 +276,22 @@ $(MEMBERS_TESTBIN): tests/protocol_members_tests.mm Makefile
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) tests/protocol_members_tests.mm \
 		-framework Foundation -o $@
 
-# --- the video driver's H.264 parameter-set check (x86_64, Rosetta) ----------
-
-$(VIDEO_TESTBIN): $(BUILD)/obj/$(ARCH)/core/RgfxVideoH264.o tests/video_h264_tests.cpp \
-	tests/video_h264_cases.hpp $(HEADERS) Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) -I tests $(BUILD)/obj/$(ARCH)/core/RgfxVideoH264.o \
-		tests/video_h264_tests.cpp -o $@
-
-# --- the video driver's HEVC parameter-set check (x86_64, Rosetta) ----------
-
-$(VIDEO_H265_TESTBIN): $(BUILD)/obj/$(ARCH)/core/RgfxVideoH265.o tests/video_h265_tests.cpp \
-	tests/video_h265_cases.hpp $(HEADERS) Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) -I tests $(BUILD)/obj/$(ARCH)/core/RgfxVideoH265.o \
-		tests/video_h265_tests.cpp -o $@
-
-# --- the video driver's entry points over a stand-in for the host's sessions (x86_64, Rosetta) ----
-# The driver logs through the bundle's log object (src/RgfxLog.cpp).
-
-VIDEO_DRIVER_TESTOBJS = $(VIDEO_OBJ_ARCH) $(BUILD)/obj/$(ARCH)/core/RgfxLog.o
-
-$(VIDEO_DRIVER_TESTBIN): $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp $(HEADERS) Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(ARCH) $(CXXFLAGS) -I tests $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp \
-		-framework IOSurface -framework CoreFoundation -o $@
-
-test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AIR_REFLECTED) $(ORACLE_REFLECTION_LIB) \
-	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) $(PREDICATED_ARGUMENTS_LIB) \
-	$(UNDECIDED_LOCATIONS_LIB) \
-	$(SHELL_TESTBIN) $(CI_KERNEL) $(STITCHABLE) $(STITCH_CONSTANTS) $(PATCH_LIB) $(STAGE_IN_ORACLE_LIB) \
-	$(INHERIT_TESTBIN) \
-	$(MEMBERS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) $(BUNDLEBIN) \
-	$(WRAP_OBJ_NAT) $(CORE_OBJ_NAT)
-	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH)
-	arch -$(ARCH) $(SER_TESTBIN)
+test: $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(ORACLE_REFLECTION_LIB) \
+	$(INHERIT_TESTBIN) $(MEMBERS_TESTBIN) $(BUNDLEBIN) $(WRAP_OBJ_NAT) $(CORE_OBJ_NAT)
+	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH)
 	RGFX_AIR_ARGUMENTS=$(AIR_LIB) RGFX_AIR_MODULE=$(AIR_MODULE) RGFX_AIR_ARGUMENTS_OLD=$(AIR_OLD_LIB) \
 		RGFX_AIR_ARGUMENTS_11=$(AIR_11_LIB) RGFX_ORACLE_REFLECTION=$(ORACLE_REFLECTION_LIB) \
 		RGFX_COMMITTED_METALLIBS=$(COMMITTED_METALLIBS) arch -$(ARCH) $(AIR_TESTBIN)
-	RGFX_CI_KERNEL=$(CI_KERNEL) RGFX_STITCHABLE=$(STITCHABLE) RGFX_STITCH_CONSTANTS=$(STITCH_CONSTANTS) \
-		RGFX_AIR_ARGUMENTS=$(AIR_LIB) RGFX_AIR_ARGUMENTS_11=$(AIR_11_LIB) RGFX_LIBRARY_FILE=$(LIBRARY_FILE) \
-		RGFX_AIR_REFLECTED=$(AIR_REFLECTED) RGFX_ORACLE_REFLECTION=$(ORACLE_REFLECTION_LIB) \
-		RGFX_PATCH=$(PATCH_LIB) RGFX_ORACLE_OVERLAP=$(ORACLE_OVERLAP_LIB) \
-		RGFX_STAGE_IN_ORACLE=$(STAGE_IN_ORACLE_LIB) RGFX_ORACLE_FNREFLECT=$(ORACLE_FNREFLECT_LIB) \
-		RGFX_STAGE_ATTRIBUTES=$(STAGE_ATTRIBUTES_LIB) RGFX_STAGE_ATTRIBUTES_SRC=tests/stage_attributes.metal \
-		RGFX_PREDICATED_ARGUMENTS=$(PREDICATED_ARGUMENTS_LIB) RGFX_UNDECIDED_LOCATIONS=$(UNDECIDED_LOCATIONS_LIB) \
-		RGFX_ORACLE_FNREFLECT_SRC=tools/oracle/oracle_fnreflect.metal arch -$(ARCH) $(SHELL_TESTBIN)
 	arch -$(ARCH) $(INHERIT_TESTBIN) $(BUNDLEBIN)
 	arch -$(ARCH) $(MEMBERS_TESTBIN) $(BUNDLEBIN) tests/protocol_members.txt \
 		tests/protocol_members_releases.txt src
-	arch -$(ARCH) $(VIDEO_TESTBIN)
-	arch -$(ARCH) $(VIDEO_H265_TESTBIN)
-	arch -$(ARCH) $(VIDEO_DRIVER_TESTBIN)
 	bash tests/bundle_files_check.sh $(BUNDLEBIN)
 	bash tests/bundle_sync_check.sh $(BUNDLEBIN) src $(WRAP_OBJ_NAT) $(CORE_OBJ_NAT)
 	bash tests/bundle_log_check.sh $(BUNDLEBIN) Info.plist src/RgfxLog.hpp
 	python3 -I -B tests/bundle_autorelease_check.py --sources src $(BUNDLEBIN)
-	python3 -I -B tests/copy_reserve_check.py src
 
-# The bundle's reads through a pointer into an object, in the built bundle of ARCH alone
-# (tests/bundle_autorelease_check.py): `make -C .. test` runs it for arm64e, the arm64 guests'
-# system processes' arch, whose build no check here runs.
 autorelease-check: $(BUNDLEBIN)
 	python3 -I -B tests/bundle_autorelease_check.py $(BUNDLEBIN)
-
-# --- the wire round trip against the host's library (native arch, this Mac's GPU) ----------
-# The bundle's own ring code (the serialiser, a queue's rings, reader and completion thread, a
-# command buffer's commit) against the host's library through its C API, with a stand-in for the
-# kext (tests/peer_tests.mm), recording the wire's traffic against tests/peer_wire2.trace. Never in
-# `make test`: it runs on the GPU, so build it first (`make peer-test-build`), then run
-# `make peer-test` holding the Mac's GPU lock. DIST is the tree `cargo xtask dist` wrote (release):
-# its archive is linked as QEMU links it, with its pkg-config file's private libraries.
-# RGFX_PEER_RECORD=1 records the trace again.
-DIST          ?= ../../target/dist-vulkan
-PEER_TESTBIN   = $(BUILD)/peer_tests
-PEER_TRACE     = tests/peer_wire2.trace
-PEER_LIBS      = $(shell sed -n 's/^Libs.private: //p' $(DIST)/lib/pkgconfig/reims-vgpu.pc)
-
-$(PEER_TESTBIN): $(CORE_OBJ_NAT) $(WRAP_OBJ_NAT) tests/peer_tests.mm $(HEADERS) \
-	$(DIST)/lib/libreims_vgpu.a $(DIST)/include/reims_vgpu.h Makefile
-	@mkdir -p $(@D)
-	$(CXX) -arch $(NATIVE) $(CXXFLAGS) $(OBJCXXFLAGS) $(PROTOCOL_QUIET) -I $(DIST)/include \
-		$(CORE_OBJ_NAT) $(WRAP_OBJ_NAT) tests/peer_tests.mm $(DIST)/lib/libreims_vgpu.a \
-		$(FRAMEWORKS) -framework CoreVideo $(PEER_LIBS) -o $@
-
-peer-test-build: $(PEER_TESTBIN)
-
-peer-test: $(PEER_TESTBIN)
-	$(PEER_TESTBIN) $(PEER_TRACE)
 
 # --- the loadable bundle (x86_64, device shell included) ---------------------
 # The IOGPUMetalDevice superclass is linked two-level against IOGPU (PRIVFW), so
@@ -531,7 +299,7 @@ peer-test: $(PEER_TESTBIN)
 # dlopens the plugin in the guest. The remaining private Metal SPI (instance
 # methods, resolved via the base at runtime) stays -undefined dynamic_lookup.
 
-bundle: $(BUNDLEBIN)
+bundle: $(BUNDLEBIN) $(COMPILERBIN)
 
 # arm64e: the linker's message-send stubs (__objc_stubs) in their small form, which branch to
 # objc_msgSend's own stub. In their default form each loads objc_msgSend from a slot of the
@@ -542,13 +310,17 @@ bundle: $(BUNDLEBIN)
 BUNDLE_LDFLAGS = $(if $(filter arm64e,$(ARCH)),-Wl$(comma)-objc_stubs_small)
 comma := ,
 
-$(BUNDLEBIN): $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH) Makefile
+$(BUNDLEBIN): $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(BUNDLE_LDFLAGS) \
 		-bundle -undefined dynamic_lookup $(FRAMEWORKS) $(PRIVFW) \
-		$(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH) -o $@
+		$(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) -o $@
 	@echo "$(notdir $@): $$(cat src/*.mm | grep -o 'RGFX_UNSUPPORTED[A-Z_]*(' | wc -l | tr -d ' ')" \
 	      "members marked RGFX_UNSUPPORTED (src/RgfxUnsupported.h)"
+
+$(COMPILERBIN): tools/reims_mtl_compiler.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) -arch $(ARCH) $(CXXFLAGS) -fblocks $(BUNDLE_LDFLAGS) tools/reims_mtl_compiler.cpp -o $@
 
 # --- the installable bundle: the directory Metal loads from /Library/GPUBundles -----
 # Contents/Info.plist and Contents/MacOS/reims-graphics, ad-hoc signed: WindowServer is a
@@ -587,13 +359,15 @@ $(PACKAGEBIN): package-slices
 	lipo -create $(PACKAGESLICES) -output $@
 endif
 
-$(PACKAGETGZ): $(PACKAGEBIN) Info.plist $(WIRE_H) Makefile
+$(PACKAGETGZ): $(PACKAGEBIN) $(COMPILERBIN) Info.plist $(WIRE_H) Makefile
 	@test -n "$(WIRE_VERSION)" || { echo "no RGFX_VERSION in $(WIRE_H)"; exit 1; }
 	rm -rf $(PACKAGE)
 	@mkdir -p $(PACKAGE)/Contents/MacOS $(PACKAGE)/Contents/Resources
 	plutil -lint Info.plist > /dev/null
 	cp Info.plist $(PACKAGE)/Contents/Info.plist
 	cp $(PACKAGEBIN) $(PACKAGE)/Contents/MacOS/reims-graphics
+	cp $(COMPILERBIN) $(PACKAGE)/Contents/MacOS/reims-mtl-compiler
+	codesign --force --sign - $(PACKAGE)/Contents/MacOS/reims-mtl-compiler
 	: > $(PACKAGE)/Contents/Resources/wire-version-$(WIRE_VERSION)
 	codesign --force --sign - $(PACKAGE)
 	codesign -v --strict $(PACKAGE)
@@ -802,5 +576,5 @@ clean:
 
 .PHONY: all test autorelease-check bundle package sweep bench pipelines res submit-probe upload-probe managed-loop \
 	refused-probe \
-	shtex-probe icb-probe encode-probe reflection-check pipeline-reflection-check peer-test peer-test-build clean
+	shtex-probe icb-probe encode-probe reflection-check pipeline-reflection-check clean
 

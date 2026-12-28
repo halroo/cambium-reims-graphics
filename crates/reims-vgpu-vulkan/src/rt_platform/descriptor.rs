@@ -164,61 +164,28 @@ pub fn texture_2d_desc(pixel_format: u64, width: u64, height: u64, mipmapped: bo
 
 impl<P: Platform> TextureDescriptor<P> for RtObj<TextureFields> {
     fn set_resource_options(&self, resource_options: u64) {
-        let recorded_call =
-            crate::recorder::rec_call!("setResourceOptions:", self, resource_options);
-        crate::recorder::run(|| {
-            self.lock().resource_options = Some(resource_options);
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().resource_options = Some(resource_options);
     }
     fn set_rotation(&self, rotation: u64) {
-        let recorded_call = crate::recorder::rec_call!("setRotation:", self, rotation);
-        crate::recorder::run(|| {
-            self.lock().rotation = Some(rotation);
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().rotation = Some(rotation);
     }
     fn set_usage(&self, usage: u64) {
-        let recorded_call = crate::recorder::rec_call!("setUsage:", self, usage);
-        crate::recorder::run(|| {
-            self.lock().usage = usage;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().usage = usage;
     }
     fn set_width(&self, width: u64) {
-        let recorded_call = crate::recorder::rec_call!("setWidth:", self, width);
-        crate::recorder::run(|| {
-            self.lock().width = width;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().width = width;
     }
     fn set_height(&self, height: u64) {
-        let recorded_call = crate::recorder::rec_call!("setHeight:", self, height);
-        crate::recorder::run(|| {
-            self.lock().height = height;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().height = height;
     }
     fn set_depth(&self, depth: u64) {
-        let recorded_call = crate::recorder::rec_call!("setDepth:", self, depth);
-        crate::recorder::run(|| {
-            self.lock().depth = depth;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().depth = depth;
     }
     fn set_texture_type(&self, texture_type: u64) {
-        let recorded_call = crate::recorder::rec_call!("setTextureType:", self, texture_type);
-        crate::recorder::run(|| {
-            self.lock().texture_type = texture_type;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().texture_type = texture_type;
     }
     fn set_pixel_format(&self, pixel_format: u64) {
-        let recorded_call = crate::recorder::rec_call!("setPixelFormat:", self, pixel_format);
-        crate::recorder::run(|| {
-            self.lock().pixel_format = pixel_format;
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        self.lock().pixel_format = pixel_format;
     }
     /// As set, 0 before any set.
     fn rotation(&self) -> u64 {
@@ -641,60 +608,50 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
     /// process's first line of the piece, where a set writes it, names the set's count and each
     /// position ([`SamplePositions`]).
     fn set_sample_positions(&self, positions: &[MtlSamplePosition]) -> RaiseResult<()> {
-        let recorded_call =
-            crate::recorder::rec_call!("setSamplePositions:count:", self, positions);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            if !positions.is_empty() && !metal_default_sample_positions(positions) {
-                let set = SamplePositions(positions);
-                refuse_with(Unbuilt::RenderPass, "setSamplePositions:count:", &set);
-            }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        if !positions.is_empty() && !metal_default_sample_positions(positions) {
+            let set = SamplePositions(positions);
+            refuse_with(Unbuilt::RenderPass, "setSamplePositions:count:", &set);
+        }
+        Ok(())
     }
 
     /// The render target's width, height and array length, the default raster sample count, the
     /// visibility result buffer and its type; the rest as the module's docs say.
     fn set_pass(&self, set: &PassSet<'_, RtPlatform>) {
-        let recorded_call = crate::recorder::rec_call!("m2v.setPass", self, set);
-        crate::recorder::run(|| {
-            let unbuilt = [
-                (
-                    set.imageblock_sample_length.is_some_and(|n| n != 0),
-                    "setImageblockSampleLength:",
-                ),
-                (
-                    set.threadgroup_memory_length.is_some_and(|n| n != 0),
-                    "setThreadgroupMemoryLength:",
-                ),
-                (set.tile_width.is_some_and(|n| n != 0), "setTileWidth:"),
-                (set.tile_height.is_some_and(|n| n != 0), "setTileHeight:"),
-            ];
-            for (_, sel) in unbuilt.into_iter().filter(|&(sent, _)| sent) {
-                refuse(Unbuilt::RenderPass, sel);
-            }
-            let mut pass = self.lock();
-            if let Some(width) = set.render_target_width {
-                pass.render_target_width = width;
-            }
-            if let Some(height) = set.render_target_height {
-                pass.render_target_height = height;
-            }
-            if let Some(layers) = set.render_target_array_length {
-                pass.render_target_array_length = layers;
-            }
-            if let Some(samples) = set.default_raster_sample_count {
-                pass.default_raster_sample_count = samples;
-            }
-            if let Some(buffer) = set.visibility_result_buffer {
-                pass.visibility_result_buffer = buffer.map(Handle::clone_ref);
-            }
-            if let Some(kind) = set.visibility_result_type {
-                pass.visibility_result_type = kind;
-            }
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        let unbuilt = [
+            (
+                set.imageblock_sample_length.is_some_and(|n| n != 0),
+                "setImageblockSampleLength:",
+            ),
+            (
+                set.threadgroup_memory_length.is_some_and(|n| n != 0),
+                "setThreadgroupMemoryLength:",
+            ),
+            (set.tile_width.is_some_and(|n| n != 0), "setTileWidth:"),
+            (set.tile_height.is_some_and(|n| n != 0), "setTileHeight:"),
+        ];
+        for (_, sel) in unbuilt.into_iter().filter(|&(sent, _)| sent) {
+            refuse(Unbuilt::RenderPass, sel);
+        }
+        let mut pass = self.lock();
+        if let Some(width) = set.render_target_width {
+            pass.render_target_width = width;
+        }
+        if let Some(height) = set.render_target_height {
+            pass.render_target_height = height;
+        }
+        if let Some(layers) = set.render_target_array_length {
+            pass.render_target_array_length = layers;
+        }
+        if let Some(samples) = set.default_raster_sample_count {
+            pass.default_raster_sample_count = samples;
+        }
+        if let Some(buffer) = set.visibility_result_buffer {
+            pass.visibility_result_buffer = buffer.map(Handle::clone_ref);
+        }
+        if let Some(kind) = set.visibility_result_type {
+            pass.visibility_result_type = kind;
+        }
     }
 
     /// An index past the eight attachments raises before any set, as Metal's subscript does.
@@ -704,68 +661,55 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
         index: u64,
         set: &ColorAttachmentSet<'_, RtPlatform>,
     ) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("m2v.setColorAttachment", self, index, set);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let i = match color_index(index) {
-                Ok(i) => i,
-                Err(raise) => return on.throw(raise),
-            };
-            let mut pass = self.lock();
-            let actions = (set.load_action, set.store_action);
-            let resolve = ResolveSet {
-                texture: set.resolve_texture,
-                level: set.resolve_level,
-                slice: set.resolve_slice,
-                depth_plane: set.resolve_depth_plane,
-                filter: None,
-            };
-            let place = (set.level, set.slice, set.depth_plane);
-            pass.colors[i].set(set.texture, place, actions, resolve);
-            if let Some(c) = set.clear_color {
-                pass.clear_colors[i] = c;
-            }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        let i = match color_index(index) {
+            Ok(i) => i,
+            Err(raise) => return on.throw(raise),
+        };
+        let mut pass = self.lock();
+        let actions = (set.load_action, set.store_action);
+        let resolve = ResolveSet {
+            texture: set.resolve_texture,
+            level: set.resolve_level,
+            slice: set.resolve_slice,
+            depth_plane: set.resolve_depth_plane,
+            filter: None,
+        };
+        let place = (set.level, set.slice, set.depth_plane);
+        pass.colors[i].set(set.texture, place, actions, resolve);
+        if let Some(c) = set.clear_color {
+            pass.clear_colors[i] = c;
+        }
+        Ok(())
     }
 
     fn set_depth_attachment(&self, set: &DepthAttachmentSet<'_, RtPlatform>) {
-        let recorded_call = crate::recorder::rec_call!("m2v.setDepthAttachment", self, set);
-        crate::recorder::run(|| {
-            let mut pass = self.lock();
-            let actions = (set.load_action, set.store_action);
-            let resolve = ResolveSet {
-                texture: set.resolve_texture,
-                level: set.resolve_level,
-                slice: set.resolve_slice,
-                depth_plane: set.resolve_depth_plane,
-                filter: set.depth_resolve_filter,
-            };
-            let place = (set.level, set.slice, set.depth_plane);
-            pass.depth.set(set.texture, place, actions, resolve);
-            pass.clear_depth = set.clear_depth.unwrap_or(pass.clear_depth);
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        let mut pass = self.lock();
+        let actions = (set.load_action, set.store_action);
+        let resolve = ResolveSet {
+            texture: set.resolve_texture,
+            level: set.resolve_level,
+            slice: set.resolve_slice,
+            depth_plane: set.resolve_depth_plane,
+            filter: set.depth_resolve_filter,
+        };
+        let place = (set.level, set.slice, set.depth_plane);
+        pass.depth.set(set.texture, place, actions, resolve);
+        pass.clear_depth = set.clear_depth.unwrap_or(pass.clear_depth);
     }
 
     fn set_stencil_attachment(&self, set: &StencilAttachmentSet<'_, RtPlatform>) {
-        let recorded_call = crate::recorder::rec_call!("m2v.setStencilAttachment", self, set);
-        crate::recorder::run(|| {
-            let mut pass = self.lock();
-            let actions = (set.load_action, set.store_action);
-            let resolve = ResolveSet {
-                texture: set.resolve_texture,
-                level: set.resolve_level,
-                slice: set.resolve_slice,
-                depth_plane: set.resolve_depth_plane,
-                filter: set.stencil_resolve_filter,
-            };
-            let place = (set.level, set.slice, set.depth_plane);
-            pass.stencil.set(set.texture, place, actions, resolve);
-            pass.clear_stencil = set.clear_stencil.unwrap_or(pass.clear_stencil);
-        });
-        crate::recorder::rec_done!(recorded_call, ());
+        let mut pass = self.lock();
+        let actions = (set.load_action, set.store_action);
+        let resolve = ResolveSet {
+            texture: set.resolve_texture,
+            level: set.resolve_level,
+            slice: set.resolve_slice,
+            depth_plane: set.resolve_depth_plane,
+            filter: set.stencil_resolve_filter,
+        };
+        let place = (set.level, set.slice, set.depth_plane);
+        pass.stencil.set(set.texture, place, actions, resolve);
+        pass.clear_stencil = set.clear_stencil.unwrap_or(pass.clear_stencil);
     }
 
     /// An index past the eight attachments raises, the caller's to catch.
@@ -1498,49 +1442,5 @@ mod tests {
         let past_half = [at(f32::from_bits(0.5f32.to_bits() + 1), 0.5)];
         let past_half = SamplePositions(&past_half).to_string();
         assert_eq!(past_half, "sample positions, count 1: (0.50000006, 0.5)");
-    }
-
-    /// The process's first count of a render pass's unbuilt piece, from a set of sample positions
-    /// that differs from Metal's defaults, writes the piece's line naming the set's count and each
-    /// position; a set of Metal's defaults before it writes none, and a set after it none (in a
-    /// child, whose stderr is its own).
-    #[test]
-    fn the_first_differing_sample_positions_name_their_count_and_positions() {
-        use crate::core::testkit::death::{Expect, Options, Outcome, run};
-        run(
-            Expect::Any,
-            Options::default(),
-            module_path!(),
-            "the_first_differing_sample_positions_name_their_count_and_positions",
-            |_| {
-                let pass = RtObj::new(PassFields::default());
-                let defaults = [at(0.75, 0.75), at(0.25, 0.25)];
-                let left = [
-                    at(0.125, 0.125),
-                    at(0.375, 0.375),
-                    at(0.125, 0.625),
-                    at(0.375, 0.875),
-                ];
-                for set in [&defaults[..], &left, &[at(0.5, 0.25); 8]] {
-                    assert_eq!(pass.set_sample_positions(set), Ok(()));
-                }
-            },
-            |r| {
-                assert_eq!(r.outcome(), &Outcome::Returned, "{}", r.stderr());
-                let out = r.stderr();
-                let lines: Vec<&str> = (out.lines())
-                    .filter(|l| l.contains("rt-unbuilt-render-pass"))
-                    .collect();
-                // A line ends with what was written: the child's first line starts with
-                // libtest's own "test NAME ... ".
-                let said = "reims-vgpu: setSamplePositions:count:: a render pass's memory \
-                            lengths, tiles or samples is not built on metal2vulkan-runtime; \
-                            refused (rt-unbuilt-render-pass), the first of its kind: sample \
-                            positions, count 4: (0.125, 0.125) (0.375, 0.375) (0.125, 0.625) \
-                            (0.375, 0.875)";
-                assert_eq!(lines.len(), 1, "{out}");
-                assert!(lines.iter().all(|l| l.ends_with(said)), "{out}");
-            },
-        );
     }
 }

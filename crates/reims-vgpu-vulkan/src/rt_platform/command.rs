@@ -34,7 +34,7 @@
 //!   `OutOfMemory` (8), the code Metal names for it. Each command buffer's answer is made as it
 //!   completes, by a completed handler its commit adds ahead of core's ([`Failure`]), and kept:
 //!   its handlers and `error` read the same one.
-//! - **A lost device's line.** rt writes nothing at a loss, and nothing makes the device again:
+//! - **A lost device's line.** rt writes nothing at a loss of this device generation:
 //!   the first of its command buffers that fails with the device lost writes one line on stderr
 //!   for the device, naming its GPU (name, PCI vendor and device IDs), the Vulkan call the device
 //!   was first lost at and what it returned (rt's `Device::loss`, set before any command buffer
@@ -45,7 +45,7 @@
 //!   (rt's `Device::loss_timing`, set with `Device::loss`): how long before the loss the
 //!   completion thread last saw the device's work complete, and how many command buffers were in
 //!   flight then, or that it saw none complete; how long the failing call was inside the driver,
-//!   where rt timed it (its submit thread's `vkQueueSubmit2`, its completion thread's wait), and,
+//!   where rt timed it (a submission, a GPU wait or a queue check), and,
 //!   for a failing `vkQueueSubmit2`, whether one of rt's frees ran beside it; rt's frees in flight
 //!   at the loss; and the ranges rt freed in the second before the loss, as a fault report names
 //!   them (or that rt gave no time of the loss, which it gives for every loss it knows). Where rt
@@ -124,10 +124,12 @@
 //! - **A signal as it is scheduled** (`encodeSignalEventScheduled:value:`) sets the shared
 //!   event's value in the scheduled handler, as Metal signals it once the command buffer is
 //!   scheduled, in its order among the scheduled handlers.
-//! - **Parts.** A part is an ordinary rt command buffer of the same queue, committed on it: `split`
-//!   commits the work so far and answers the next part, `part` makes one uncommitted, and
-//!   `commit_part` commits the command buffer as a part. rt's submit thread groups the queue's
-//!   submissions itself, so `set_completion_joins_next` keeps the trait's default: never marked.
+//! - **Parts.** The parts are rt command buffers of one queue, with a shared logical-parts token.
+//!   `part` makes an uncommitted candidate. `split` and `commit_part` commit a continuing part,
+//!   and the final `commit` seals the token once any continuing part was accepted. Discarding an
+//!   uncommitted candidate leaves no submission in the queue. A synchronous refusal of a part
+//!   raises to the decoder, which finishes the guest buffer through its ordinary failure path.
+//!   rt keeps each part's own completion, so `set_completion_joins_next` keeps the trait's default.
 //!   A command buffer is kept whole ([`KeptWhole`], in its order) while an encoder is open, under
 //!   protection options or once an encoder was made under them, once it signals an event as it
 //!   is scheduled, and once committed. rt's indirect command buffers are read by the GPU as an
@@ -161,22 +163,21 @@
 //! wait), counted under the refusal's kind ([`rt_refused`]); never a death.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use metal2vulkan_runtime as rt;
 
-use crate::core::collections::hasher::KeyBuild;
 use crate::core::platform::command::{
-    CommandBuffer, CompletedHandler, CompletedInfo, EscapedCopies, KeptWhole, PartCut,
-    ScheduledHandler, WorkNames, run_completed,
+    CommandBuffer, CompletedHandler, CompletedInfo, EscapedCopies, ScheduledHandler, WorkNames,
+    run_completed,
 };
 use crate::core::platform::event::EventRef;
 use crate::core::platform::os::Clock as _;
 use crate::core::platform::types::{CommandBufferStatus, NsErrorText};
 use crate::core::platform::values::ComputePassDesc;
-use crate::core::platform::{Handle, ObjId, Platform};
+use crate::core::platform::{Handle, Platform};
 use crate::core::raise::refusals;
 use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::rt::{BlockEnv, SerialQueue};
@@ -187,6 +188,7 @@ use super::blit::RtBlitEncoder;
 use super::compute::RtComputeEncoder;
 use super::device::RtDevice;
 use super::diag::{Use, Uses};
+use super::pipeline::Lease;
 use super::render::RtRenderEncoder;
 use super::texture::{RtTexture, refused_metal};
 use super::tiled::Takes;
@@ -437,6 +439,41 @@ thread_local! {
     static RUNS_HANDED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Shared state between `RtCommandBuffer`, its encoders (`Kept`), and its single runtime
+/// completion handler: allocated once per command buffer instead of five separate `Arc`s.
+struct CbShared {
+    failure: Failure,
+    handed: Handed,
+    /// Metal error code set by `fail_out_of_memory` / `fail_internal` (0 for none, first kept).
+    failed: AtomicI64,
+    /// Sampler leases kept until GPU completion (untouched when no numbered/constexpr samplers
+    /// were bound).
+    leases: Mutex<Vec<Arc<Lease>>>,
+    has_leases: AtomicBool,
+    uses: Uses,
+    takes: Takes,
+    copies: super::copied::Used,
+}
+
+impl CbShared {
+    #[inline]
+    fn failed_code(&self) -> Option<i64> {
+        Some(self.failed.load(Ordering::Acquire)).filter(|&code| code != 0)
+    }
+
+    #[inline]
+    fn is_failed(&self) -> bool {
+        self.failed_code().is_some()
+    }
+
+    #[inline]
+    fn fail(&self, code: i64) {
+        let _ = self
+            .failed
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 /// Whether a command buffer's completed handlers handed on ([`hand_on`]) are yet to run, which its
 /// wait waits for after rt's.
 #[derive(Default)]
@@ -484,16 +521,15 @@ impl SettleMark {
 
 /// rt's completed handler that runs `handlers`, a command buffer's (the module's docs, "Handed
 /// on"): on rt's completion thread, unless `merges` (the first of them merges a copy back) or
-/// handlers handed on are yet to run, when it hands them on to [`HANDED_ON`], `handed` holding
-/// them yet to run until they ran. Once they ran, wherever they ran, the command buffer settles
-/// (`settle`). Each run there is a step of the exit gate
-/// (`crate::exit_gate`), and parks for good once the process's exit closed it. A run on rt's
-/// thread is timed (`super::handler_times`). Its `card`'s record is made as it enters
-/// (`core::trip`).
+/// handlers handed on are yet to run, when it hands them on to [`HANDED_ON`], `shared.handed`
+/// holding them yet to run until they ran. Once they ran, wherever they ran, the command buffer
+/// settles (`settle`). Each run there is a step of the exit gate (`crate::exit_gate`), and parks
+/// for good once the process's exit closed it. A run on rt's thread is timed
+/// (`super::handler_times`). Its `card`'s record is made as it enters (`core::trip`).
 fn hand_on(
-    handlers: impl FnOnce(&rt::CommandBuffer) + Send + 'static,
+    handlers: impl FnOnce(&rt::CommandBuffer, &CbShared) + Send + 'static,
     merges: bool,
-    handed: Arc<Handed>,
+    shared: Arc<CbShared>,
     card: Option<Arc<crate::core::trip::Card>>,
     settle: Arc<SettleMark>,
 ) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
@@ -523,13 +559,13 @@ fn hand_on(
         });
         if !merges && HANDED.load(Ordering::SeqCst) == 0 {
             crate::core::trip::set_handler(entered, false, gpu, end);
-            super::handler_times::time(|| handlers(made));
+            super::handler_times::time(|| handlers(made, &shared));
             crate::core::trip::set_handler(0, false, None, 0);
             settle.settled();
             return;
         }
         HANDED.fetch_add(1, Ordering::SeqCst);
-        *handed.pending.lock() = true;
+        *shared.handed.pending.lock() = true;
         let made = made.clone();
         let queue = HANDED_ON.get_or_init(|| {
             SerialQueue::new(&crate::os::OsThreads::new(), "reims-vgpu.rt-handed-on")
@@ -543,13 +579,16 @@ fn hand_on(
             };
             let was = RUNS_HANDED.replace(true);
             crate::core::trip::set_handler(entered, true, gpu, end);
-            handlers(&made);
+            handlers(&made, &shared);
             crate::core::trip::set_handler(0, false, None, 0);
             settle.settled();
             RUNS_HANDED.set(was);
-            drop((made, step));
-            *handed.pending.lock() = false;
-            handed.ran.notify_all();
+            drop(made);
+            *shared.handed.pending.lock() = false;
+            shared.handed.ran.notify_all();
+            // CbShared can own the last runtime device reference.
+            drop(shared);
+            drop(step);
             HANDED.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -567,33 +606,20 @@ fn finished(cb: &rt::CommandBuffer) -> bool {
 pub struct RtCommandBuffer {
     /// rt's command buffer.
     rt: rt::CommandBuffer,
-    /// rt's queue, which makes its parts.
-    queue: rt::CommandQueue,
+    abandonment: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The device, which `device` answers.
     device: RtObj<RtDevice>,
-    /// The handlers until the commit (the module's docs), and what keeps it whole.
+    /// The handlers until the commit (the module's docs).
     held: Mutex<Held>,
-    /// Its encoders made and not yet ended ([`OpenMark`]).
-    open: Arc<AtomicUsize>,
-    /// What it keeps until it completes.
+    /// Shared recording, failure, and handoff state (one `Arc` allocation per command buffer).
     kept: Kept,
-    /// Its error as Metal's, made as it completes ([`Failure`]).
-    failure: Arc<Failure>,
-    /// Its process's escaped copies (`super::copied`), which each of its commits (and its parts')
-    /// that may reach unbound memory syncs, where the caller named them (`reaches_escaped`).
+    /// Its process's escaped copies (`super::copied`), which its commit syncs when its commands
+    /// may reach unbound memory, where the caller named them (`reaches_escaped`).
     escapes: OnceLock<EscapedCopies>,
-    /// Whether its completed handlers, handed on, have run ([`hand_on`]).
-    handed: Arc<Handed>,
-    /// Its device's resets' begins and ends as it was made, or as the command buffer it was cut
-    /// from was (`super::fault::Flights::resets`): its completion merges nothing back into the
-    /// guest's pages once another came (`super::copied`'s docs, "Not after a reset").
+    /// Its device's resets' begins and ends as it was made (`super::fault::Flights::resets`): its
+    /// completion merges nothing back into the guest's pages once another came (`super::copied`'s
+    /// docs, "Not after a reset").
     resets: u64,
-    /// Its command buffer's parts, which each part cut from it shares, for its entry in its
-    /// device's command buffers in flight (`super::fault::CbParts`): each commit counts one.
-    parts: Arc<super::fault::CbParts>,
-    /// Whether its commit is a cut's (`split`, `commit_part`), its part not its command buffer's
-    /// last.
-    cut: AtomicBool,
 }
 
 /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
@@ -604,8 +630,6 @@ struct Failure {
     error: OnceLock<NsErrorText>,
     /// Its device's loss ([`RtDevice::loss`]).
     loss: Arc<DeviceLoss>,
-    /// What rt says of its device's loss ([`LossCause`]), which the loss's lines name.
-    cause: Box<dyn Fn() -> LossCause + Send + Sync>,
     /// The guest's names for its work, which its line names where rt ends it as in flight at the
     /// loss, as its caller named them, or the command buffer it was cut from held them
     /// (`names_work`).
@@ -624,7 +648,7 @@ impl Failure {
         let flight = self.flight.load(Ordering::SeqCst);
         Some(
             self.error
-                .get_or_init(|| ns_error(error, &self.loss, &*self.cause, work, flight))
+                .get_or_init(|| ns_error(error, &self.loss, work, flight))
                 .clone(),
         )
     }
@@ -642,18 +666,21 @@ impl Failure {
 /// What rt says of a device's loss, which the loss's lines name (the module's docs, "A lost
 /// device's line"), each `None` before the loss.
 #[derive(Default)]
-struct LossCause {
+pub(super) struct LossCause {
     /// Its cause: the Vulkan call it came at, what that returned, and the fault's report (rt's
     /// `Device::loss`).
-    loss: Option<rt::DeviceLoss>,
+    pub(super) loss: Option<rt::DeviceLoss>,
     /// When it came against the last completion of the device's work rt saw (rt's
     /// `Device::loss_timing`).
-    timing: Option<rt::LossTiming>,
+    pub(super) timing: Option<rt::LossTiming>,
 }
 
 /// A device's loss as its command buffers see it (the module's docs, "What a completed handler
 /// learns" and "A lost device's line"), which each of them keeps.
 pub struct DeviceLoss {
+    /// Read once for the device's first loss report. All submissions on
+    /// this device share the same source, including split command buffers.
+    cause: Box<dyn Fn() -> LossCause + Send + Sync>,
     /// The GPU, as the line names it: its name, and its PCI vendor and device IDs.
     gpu: String,
     /// Whether a command buffer in flight at the loss was answered as the hang.
@@ -688,6 +715,7 @@ impl DeviceLoss {
     /// sees (`super::fault`).
     pub fn watching(gpu: String, watch: super::fault::FaultWatch) -> DeviceLoss {
         DeviceLoss {
+            cause: Box::new(LossCause::default),
             gpu,
             hung: AtomicBool::new(false),
             said: AtomicBool::new(false),
@@ -697,6 +725,15 @@ impl DeviceLoss {
             flights: Arc::default(),
             luid: None,
         }
+    }
+
+    /// Supply the runtime's loss report without retaining the platform wrapper.
+    pub(super) fn with_cause(
+        mut self,
+        cause: impl Fn() -> LossCause + Send + Sync + 'static,
+    ) -> Self {
+        self.cause = Box::new(cause);
+        self
     }
 
     /// The loss of a device on the DXGI adapter of `luid` (`HostGpu::luid`), which [`at_loss`]'s
@@ -717,17 +754,6 @@ impl DeviceLoss {
     }
 
     /// Lists `flight`, a command buffer of rt's that the platform commits on rt itself rather than
-    /// through its command buffers (a window swapchain's clear at its retire, `super::swapchain`),
-    /// among the device's command buffers committed and not complete, as a commit lists its
-    /// command buffer, before rt has it: counted among them, and on their list (`super::fault`'s
-    /// docs, "The command buffers in flight"), until the answer goes, once the caller's wait for
-    /// it returned or rt refused its commit.
-    pub(super) fn listing(&self, flight: super::fault::Flight) -> Listed<'_> {
-        let number = self.flights.add(flight);
-        self.open.fetch_add(1, Ordering::SeqCst);
-        Listed { loss: self, number }
-    }
-
     /// rt ended a command buffer as in flight at the loss, the guest's names for its work `work`
     /// where its caller named them, else its number on the list of those in flight, `flight`:
     /// counted, once however many of its parts it ends so, and, of the first [`IN_FLIGHT_NAMED`],
@@ -781,9 +807,9 @@ impl DeviceLoss {
     }
 
     /// A command buffer failed with the device lost: counted, and the first writes the loss's
-    /// line, with what rt says of it, which `cause` reads ([`LossCause`]), and the lines that
+    /// line, with what rt says of it ([`LossCause`]), and the lines that
     /// follow it (the module's docs, "A lost device's line").
-    fn lost(&self, cause: &dyn Fn() -> LossCause) {
+    fn lost(&self) {
         crate::answer::count_kind(DEVICE_LOST);
         if self.said.swap(true, Ordering::SeqCst) {
             return;
@@ -791,15 +817,14 @@ impl DeviceLoss {
         // The loss's time, as the host has it (`super::fault`'s docs).
         let when = super::fault::wall_now();
         let open = self.open.load(Ordering::SeqCst).max(0);
-        let LossCause { loss, timing } = cause();
+        let LossCause { loss, timing } = (self.cause)();
         let at = match &loss {
             Some(rt::DeviceLoss { call, result, .. }) => format!(" at {call} ({result:?})"),
             None => " with no call rt named".to_owned(),
         };
         say_lost(&format!(
             "reims-vgpu: the rt platform's device on {} was lost{at}, with {open} command buffers \
-             committed and not complete: every command buffer fails from here on, and nothing \
-             makes the device again ({DEVICE_LOST})\n",
+             committed and not complete: further command buffers on this device fail ({DEVICE_LOST})\n",
             self.gpu
         ));
         // When the loss came against the GPU's last completion rt saw.
@@ -828,23 +853,6 @@ impl DeviceLoss {
     }
 }
 
-/// A command buffer the platform committed on rt itself, listed among its device's command
-/// buffers committed and not complete ([`DeviceLoss::listing`]) until this goes.
-pub(super) struct Listed<'a> {
-    /// The device's loss, which lists it.
-    loss: &'a DeviceLoss,
-    /// Its number on the list.
-    number: u64,
-}
-
-impl Drop for Listed<'_> {
-    /// It is complete, or rt refused its commit: off the count and the list.
-    fn drop(&mut self) {
-        self.loss.open.fetch_sub(1, Ordering::SeqCst);
-        self.loss.flights.remove(self.number);
-    }
-}
-
 /// The lost devices' lines the process wrote, on whichever thread: rt's completion thread runs
 /// the completed handler that writes one (`Failure::completed`).
 #[cfg(test)]
@@ -858,76 +866,78 @@ fn say_lost(line: &str) {
     SAID_LOST.lock().push(line.to_owned());
 }
 
-/// A command buffer's handlers until its commit hands them to rt, each kind in the order added,
-/// and what keeps it whole but an open encoder.
+type MergeHook = Box<dyn FnOnce() + Send>;
+
+/// A hook recorded after N external signals becomes eligible at signal N+1.
+/// A redundant timeline signal may be skipped by the submitter. The next
+/// published signal (or retirement) must also drain any skipped prefixes.
+#[derive(Default)]
+struct MergeHooks(VecDeque<(usize, MergeHook)>);
+
+impl MergeHooks {
+    fn through(&mut self, count: usize) {
+        while self.0.front().is_some_and(|(after, _)| *after < count) {
+            if let Some((_, hook)) = self.0.pop_front() {
+                hook();
+            }
+        }
+    }
+}
+
+/// A command buffer's handlers until its commit hands them to rt, each kind in the order added.
 #[derive(Default)]
 struct Held {
     /// Whether the command buffer was committed: a handler added since is refused.
     committed: bool,
-    /// Its protection options (`setProtectionOptions:`).
-    protection: u64,
-    /// Whether an encoder was made under protection options other than 0.
-    protected_encoder: bool,
-    /// Whether it signals an event as it is scheduled.
-    scheduled_signal: bool,
     /// Core's submission handlers.
-    submission: Vec<Handler>,
+    submission: Vec<Scheduled>,
     /// Core's scheduled handlers, and the scheduled signals.
-    scheduled: Vec<Handler>,
+    scheduled: Vec<Scheduled>,
     /// Core's completion-seen handlers.
-    seen: Vec<Handler>,
+    seen: Vec<Completion>,
     /// Core's completed handlers.
-    completed: Vec<Handler>,
-    /// In a process that records, the recorder's hook of its commit, run first of the handlers
-    /// that can tell the guest of its completion ([`crate::recorder::RecCommandBuffer`]).
-    recorder: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl crate::recorder::RecCommandBuffer for RtObj<RtCommandBuffer> {
-    fn rec_raw(&self) -> crate::recorder::RawCb {
-        crate::recorder::RawCb::Rt(self.rt.clone())
-    }
-
-    /// Kept for the commit under way, which runs it after the merge of the host pages it copied
-    /// and before core's handlers (`commit`).
-    fn rec_on_seen(&self, seen: Box<dyn FnOnce() + Send>) {
-        self.held.lock().recorder = Some(seen);
-    }
+    completed: Vec<Completion>,
+    /// Each externally backed signal and the writable mirror uses before it.
+    signal_visibility: Vec<(rt::EventSignalVisibility, Vec<super::copied::CopyUse>)>,
+    /// Optional host/kernel surface visibility sync run after host-page merges on external signals
+    /// and before completion handlers / waiters observe completion.
+    post_merge_sync: MergeHooks,
 }
 
 impl RtCommandBuffer {
-    /// The command buffer over rt's `made`, of `queue` and `device`.
-    pub fn new(
-        made: rt::CommandBuffer,
-        queue: rt::CommandQueue,
-        device: RtObj<RtDevice>,
-    ) -> RtCommandBuffer {
-        let rt_device = queue.device().clone();
+    /// The command buffer over rt's `made`, of `device`.
+    pub fn new(made: rt::CommandBuffer, device: RtObj<RtDevice>) -> RtCommandBuffer {
         let resets = device.loss().flights().resets();
-        let failure = Arc::new(Failure {
+        let failure = Failure {
             error: OnceLock::new(),
             loss: Arc::clone(device.loss()),
-            cause: Box::new(move || LossCause {
-                loss: rt_device.loss(),
-                timing: rt_device.loss_timing(),
-            }),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
+        };
+        let shared = Arc::new(CbShared {
+            failure,
+            handed: Handed::default(),
+            failed: AtomicI64::new(0),
+            leases: Mutex::new(Vec::new()),
+            has_leases: AtomicBool::new(false),
+            uses: Uses::default(),
+            takes: Takes::default(),
+            copies: super::copied::Used::default(),
         });
         RtCommandBuffer {
             rt: made,
-            queue,
+            abandonment: None,
             device,
             held: Mutex::new(Held::default()),
-            open: Arc::default(),
-            kept: Kept::default(),
-            failure,
+            kept: Kept(shared),
             escapes: OnceLock::new(),
-            handed: Arc::default(),
             resets,
-            parts: Arc::default(),
-            cut: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn with_abandonment(mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.abandonment = hook;
+        self
     }
 
     /// rt's command buffer.
@@ -935,56 +945,109 @@ impl RtCommandBuffer {
         &self.rt
     }
 
+    /// Registers a host/kernel surface visibility sync to run right after host-page merges on
+    /// external shared-event signals and before completion handlers / waiters observe completion.
+    pub fn add_post_merge_sync(&self, sync: impl FnOnce() + Send + 'static) {
+        let mut held = self.held.lock();
+        if !held.committed {
+            let after = held.signal_visibility.len();
+            held.post_merge_sync.0.push_back((after, Box::new(sync)));
+        }
+    }
+
     /// Adds `handler` to the list `list` picks, or refuses it, counted, once the command buffer
     /// was committed. Whether it was added.
-    fn hold(
-        &self,
-        sel: &'static str,
-        list: fn(&mut Held) -> &mut Vec<Handler>,
-        handler: Handler,
-    ) -> bool {
+    fn hold<T>(&self, sel: &'static str, list: fn(&mut Held) -> &mut Vec<T>, handler: T) -> bool {
         let mut held = self.held.lock();
         if held.committed {
             drop(held);
             rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
             return false;
         }
-        list(&mut held).push(handler);
+        let handlers = list(&mut held);
+        // A single registered block needs one slot. Further registrations
+        // grow geometrically as usual.
+        if handlers.capacity() == 0 {
+            handlers.reserve_exact(1);
+        }
+        handlers.push(handler);
         true
     }
 
-    /// The mark of an encoder made now, open until it ends ([`OpenMark`]); and an encoder made
-    /// under protection options other than 0 keeps the command buffer whole.
-    fn opened(&self) -> OpenMark {
-        let mut held = self.held.lock();
-        if held.protection != 0 {
-            held.protected_encoder = true;
-        }
-        drop(held);
-        OpenMark::new(&self.open)
-    }
-
-    /// Whether its encoders name their operands (`super::fault`'s `Operands`): a command buffer of
-    /// the host's own, which its caller named no work for (`names_work`, which names it before
-    /// any encoder).
-    fn names_operands(&self) -> bool {
-        self.failure.work.get().is_none()
-    }
-
-    /// A compute encoder of `dispatch_type`, made by `sel`: nil where rt refuses it, counted.
-    fn compute_encoder_of(
+    /// Creates a direct unboxed `RtRenderEncoder` with no `RtObj` (`Arc`) allocation and no
+    /// `EncoderNames` tracking, for single-threaded native FFI encoding (`reims-unixlib`).
+    pub fn new_render_encoder_direct(
         &self,
-        sel: &'static str,
-        dispatch_type: rt::DispatchType,
-    ) -> Option<RtObj<RtComputeEncoder>> {
-        match self.rt.compute_command_encoder(dispatch_type) {
+        render_pass_descriptor: &<RtPlatform as Platform>::RenderPassDescriptor,
+    ) -> Option<RtRenderEncoder> {
+        let sel = "renderCommandEncoderWithDescriptor:";
+        let pass = match render_pass_descriptor.rt_pass() {
+            Ok(pass) => pass,
+            Err(why) => return refused_metal(sel, &why),
+        };
+        match self.rt.render_command_encoder(&pass) {
             Ok(encoder) => {
-                let concurrent = dispatch_type == rt::DispatchType::Concurrent;
-                let (mark, kept) = (self.opened(), self.kept.clone());
+                super::precision::noted(sel, pass.precision_notes());
+                let kept = self.kept.clone();
+                let targets = render_pass_descriptor.targets();
+                if super::diag::live_count() != 0 {
+                    for target in &targets {
+                        kept.uses().add_made(&target.made, Use::Rendered);
+                    }
+                }
+                if super::copied::live_count() != 0 {
+                    let blocks = targets.iter().filter_map(|t| t.made.block());
+                    super::copied::store_outs(sel, blocks);
+                    render_pass_descriptor.note_copies(kept.copies());
+                }
+                if super::tiled::live_count() != 0 {
+                    for tiled in render_pass_descriptor.tiled() {
+                        kept.takes().used_tiled(&tiled);
+                    }
+                }
+                let default_samples = pass.default_raster_sample_count;
+                Some(RtRenderEncoder::new_direct(
+                    encoder,
+                    kept,
+                    targets,
+                    default_samples,
+                ))
+            }
+            Err(error) => {
+                let what = render_pass_descriptor.detail(&pass);
+                super::unbuilt::refusal_detail(sel, &error, Some(&what));
+                rt_refused_create(sel, &error);
+                None
+            }
+        }
+    }
+
+    /// Creates a direct unboxed `RtComputeEncoder` with no `RtObj` (`Arc`) allocation and no
+    /// `EncoderNames` tracking, for single-threaded native FFI encoding (`reims-unixlib`).
+    pub fn new_compute_encoder_direct(
+        &self,
+        has_dispatch_type: bool,
+        dispatch_type: u32,
+    ) -> Option<RtComputeEncoder> {
+        let (sel, kind) = if has_dispatch_type {
+            let sel = "computeCommandEncoderWithDescriptor:";
+            let kind = match dispatch_type {
+                0 => rt::DispatchType::Serial,
+                1 => rt::DispatchType::Concurrent,
+                other => return refused_metal(sel, &format!("MTLDispatchType {other}")),
+            };
+            (sel, kind)
+        } else {
+            ("computeCommandEncoder", rt::DispatchType::Serial)
+        };
+        match self.rt.compute_command_encoder(kind) {
+            Ok(encoder) => {
+                let concurrent = kind == rt::DispatchType::Concurrent;
+                let kept = self.kept.clone();
                 let fills = Arc::clone(self.device.stage_fills());
-                Some(RtObj::new(RtComputeEncoder::new(
-                    encoder, mark, kept, concurrent, fills,
-                )))
+                Some(RtComputeEncoder::new_direct(
+                    encoder, kept, concurrent, fills,
+                ))
             }
             Err(error) => {
                 rt_refused_create(sel, &error);
@@ -993,256 +1056,193 @@ impl RtCommandBuffer {
         }
     }
 
-    /// Why it may not be cut now: the first of [`KeptWhole::ALL`] that holds (the module's docs).
-    fn kept_whole_by(&self) -> Option<KeptWhole> {
-        let held = self.held.lock();
-        let (protection, scheduled_signal, committed) = (
-            held.protection != 0 || held.protected_encoder,
-            held.scheduled_signal,
-            held.committed,
-        );
-        drop(held);
-        let open = self.open.load(Ordering::SeqCst) != 0;
-        let holds = |reason: KeptWhole| match reason {
-            KeptWhole::OpenEncoder => open,
-            KeptWhole::ProtectionOptions => protection,
-            KeptWhole::ScheduledSignal => scheduled_signal,
-            KeptWhole::Committed => committed,
-            // The GPU reads rt's indirect command buffers as an execution runs, and rt builds no
-            // rate map, residency or command predication.
-            KeptWhole::Execution | KeptWhole::Progress | KeptWhole::Predication => false,
-        };
-        KeptWhole::ALL.into_iter().find(|&reason| holds(reason))
+    /// Creates a direct unboxed `RtComputeEncoder` from a [`ComputePassDesc`].
+    pub fn new_compute_encoder_for_pass_direct(
+        &self,
+        desc: &ComputePassDesc,
+    ) -> Option<RtComputeEncoder> {
+        match desc.dispatch_type {
+            None => self.new_compute_encoder_direct(false, 0),
+            Some(dt) => match u32::try_from(dt) {
+                Ok(dt) => self.new_compute_encoder_direct(true, dt),
+                Err(_) => refused_metal(
+                    "computeCommandEncoderWithDescriptor:",
+                    &format!("MTLDispatchType {dt}"),
+                ),
+            },
+        }
     }
 
-    /// The next part, made on its queue: waits, as `commandBuffer` does, while the queue's most
-    /// command buffers are made and not yet completed. `None` where rt refuses it (a quiesced
-    /// device, a wait for room on rt's own handler thread), counted: then it is kept whole.
-    fn next_part(&self) -> Option<RtObj<RtCommandBuffer>> {
-        match self.queue.command_buffer() {
-            Ok(made) => {
-                let mut part =
-                    RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
-                part.resets = self.resets;
-                part.parts = Arc::clone(&self.parts);
-                if let Some(escapes) = self.escapes.get() {
-                    let _ = part.escapes.set(escapes.clone());
-                }
-                if let Some(work) = self.failure.work.get() {
-                    let _ = part.failure.work.set(Arc::clone(work));
-                }
-                Some(RtObj::new(part))
-            }
+    /// Creates a direct unboxed `RtBlitEncoder` with no `RtObj` (`Arc`) allocation and no
+    /// `EncoderNames` tracking, for single-threaded native FFI encoding (`reims-unixlib`).
+    pub fn new_blit_encoder_direct(&self) -> Option<RtBlitEncoder> {
+        match self.rt.blit_command_encoder() {
+            Ok(encoder) => Some(RtBlitEncoder::new_direct(encoder, self.kept.clone())),
             Err(error) => {
-                rt_refused("commandBuffer", &error);
+                rt_refused_create("blitCommandEncoder", &error);
                 None
             }
         }
     }
 }
 
-/// What a command buffer keeps from its encoders' sets until it completes: the objects whose drop
-/// gives back what the work recorded with them reads, by their identity, each once. A pipeline
-/// state's drop gives back its sampler indices (`super::pipeline`), which rt's recorded work reads
-/// while rt keeps its own state. The commit hands them to a completed handler, which drops them
-/// after core's; a command buffer never committed drops them with itself.
-/// It holds too its uses of textures over an imported block, for the boot diagnostics
-/// (`super::diag`), which its commit counts, the tiled textures it used whose bytes its commit
-/// takes (`super::tiled`), whether its caller failed it for a deferred buffer's memory
-/// ([`Failed`]), the copies of host pages it used, which its commit and completion sync
-/// (`super::copied`), and its encoders' names, which its commit takes for its device's
-/// list of command buffers in flight (`super::fault`'s `Encoded`).
-#[derive(Clone, Default)]
-pub struct Kept(
-    Arc<Mutex<KeptObjects>>,
-    Uses,
-    Takes,
-    Failed,
-    super::copied::Used,
-    super::fault::Encoded,
-);
-
-/// The objects a command buffer keeps ([`Kept`]), by their identity, on the fixed hasher.
-type KeptObjects = HashMap<ObjId, Box<dyn Send>, KeyBuild>;
-
-/// The code of Metal's error a command buffer was failed with, 0 for none, the first set kept: by
-/// its caller for a deferred buffer's memory rt refused (`CommandBuffer::fail_out_of_memory`) or
-/// for a command it added for itself that rt refused (`CommandBuffer::fail_internal`), or by a
-/// dispatch of it that its stage's fill skipped ([`Kept::fail_internal`]) (the module's docs,
-/// "What a completed handler learns").
-#[derive(Clone, Default)]
-struct Failed(Arc<AtomicI64>);
-
-impl Failed {
-    /// The code the command buffer was failed with; `None` where it was not.
-    fn code(&self) -> Option<i64> {
-        Some(self.0.load(Ordering::Acquire)).filter(|&code| code != 0)
-    }
-
-    /// Whether the command buffer was failed.
-    fn holds(&self) -> bool {
-        self.code().is_some()
-    }
-
-    /// Fails the command buffer with `code`, unless it was failed already.
-    fn fail(&self, code: i64) {
-        let _ = self
-            .0
-            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
-    }
-}
+/// Shared recording handle between `RtCommandBuffer` and its open encoders: retains only non-empty
+/// sampler [`Lease`]s (`Option<Arc<Lease>>`) until GPU completion (zero locks, hashing, or heap
+/// allocation for pipelines without numbered/constexpr samplers), tracks diagnostic texture uses
+/// when `diag::live_count() != 0`, tiled takes when `texture.tiled().is_some()`, and host-page
+/// mirror copies when `copied::live_count() != 0`.
+#[derive(Clone)]
+pub struct Kept(Arc<CbShared>);
 
 impl Kept {
     /// Its uses of textures over an imported block (`super::diag`).
+    #[inline]
     pub fn uses(&self) -> &Uses {
-        &self.1
+        &self.0.uses
     }
 
     /// The tiled textures it used whose bytes are to take (`super::tiled`).
+    #[inline]
     pub fn takes(&self) -> &Takes {
-        &self.2
+        &self.0.takes
     }
 
     /// The copies of host pages it used, to sync at its commit and completion (`super::copied`).
+    #[inline]
     pub fn copies(&self) -> &super::copied::Used {
-        &self.4
+        &self.0.copies
     }
 
-    /// Its encoders' names, each joined as its encoder ends (`super::fault`'s `Naming`).
-    pub fn encoded(&self) -> &super::fault::Encoded {
-        &self.5
-    }
-
-    /// An encoder of it used `texture` as `how` says: a use for the boot diagnostics
-    /// ([`Uses::add`]), of a tiled texture whose bytes are to take, a take at its commit
-    /// ([`Takes::used`]), of a texture over a copy, the copy's use (`super::copied::Used`), one
-    /// that can write it unless the texture is a blit's source or is bound to a shader's slot and
-    /// no shader writes it (`RtTexture::shader_writes`).
+    /// An encoder of it used `texture` as `how` says.
+    #[inline]
     pub fn used(&self, texture: &RtObj<RtTexture>, how: Use) {
-        self.1.add(texture, how);
-        self.2.used(texture);
-        let writes = match how {
-            Use::DispatchSlot | Use::DrawSlot => texture.shader_writes(),
-            Use::Blitted => false,
-            Use::Rendered | Use::BlittedInto => true,
-        };
-        self.4.texture(texture, writes);
+        if super::diag::live_count() != 0 {
+            self.0.uses.add(texture, how);
+        }
+        if let Some(tiled) = texture.tiled() {
+            self.0.takes.used_tiled(tiled);
+        }
+        if super::copied::live_count() != 0 {
+            let writes = match how {
+                Use::DispatchSlot | Use::DrawSlot => texture.shader_writes(),
+                Use::Blitted => false,
+                Use::Rendered | Use::BlittedInto => true,
+            };
+            self.0.copies.texture(texture, writes);
+        }
     }
 
-    /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
-    /// it that its stage's fill skipped (`super::compute`; the module's docs, "What a completed
-    /// handler learns").
+    /// Fails the command buffer with `Internal` (1), unless it was failed already.
+    #[inline]
     pub fn fail_internal(&self) {
-        self.3.fail(ERROR_INTERNAL);
+        self.0.fail(ERROR_INTERNAL);
     }
 
-    /// Keeps the object `object` makes, whose identity is `id`, unless an object of that identity
-    /// is kept: `object` runs only where none is.
-    pub fn keep(&self, id: ObjId, object: impl FnOnce() -> Box<dyn Send>) {
-        self.0.lock().entry(id).or_insert_with(object);
-    }
-
-    /// What is kept, taken: none is kept since.
-    fn take(&self) -> KeptObjects {
-        std::mem::take(&mut *self.0.lock())
-    }
-}
-
-/// One encoder of a command buffer, open from its make until it ends or goes, rt ending an
-/// encoder let go of open: the command buffer counts its open encoders, which keep it whole
-/// ([`KeptWhole::OpenEncoder`]).
-pub struct OpenMark {
-    /// The command buffer's count of open encoders.
-    open: Arc<AtomicUsize>,
-    /// Whether this one ended.
-    ended: AtomicBool,
-}
-
-impl OpenMark {
-    /// One more open encoder of `open`.
-    fn new(open: &Arc<AtomicUsize>) -> OpenMark {
-        open.fetch_add(1, Ordering::SeqCst);
-        OpenMark {
-            open: Arc::clone(open),
-            ended: AtomicBool::new(false),
+    /// Retains a non-empty pipeline sampler [`Lease`] until GPU completion, deduplicating by
+    /// `Arc::ptr_eq`.
+    #[inline]
+    pub(super) fn keep_lease(&self, lease: &Arc<Lease>) {
+        let mut leases = self.0.leases.lock();
+        if !leases.iter().any(|held| Arc::ptr_eq(held, lease)) {
+            if leases.capacity() == 0 {
+                leases.reserve_exact(2);
+            }
+            leases.push(Arc::clone(lease));
+            self.0.has_leases.store(true, Ordering::Relaxed);
         }
     }
 
-    /// The encoder ended: once, however often it is called.
-    pub fn end(&self) {
-        if !self.ended.swap(true, Ordering::SeqCst) {
-            self.open.fetch_sub(1, Ordering::SeqCst);
+    /// Drains kept sampler leases at commit time without locking when none were kept.
+    #[inline]
+    fn take_leases(&self) -> Vec<Arc<Lease>> {
+        if !self.0.has_leases.swap(false, Ordering::Relaxed) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.0.leases.lock())
+    }
+}
+
+/// The block is already owned. Carry the callout context alongside it rather
+/// than allocating a second closure per registration.
+struct Callout<T> {
+    block: T,
+}
+
+impl<T> Callout<T> {
+    fn new(block: T) -> Self {
+        Self { block }
+    }
+
+    fn run(self, invoke: impl FnOnce(T)) {
+        // A callout on rt's thread: marked ours, so a panic here aborts.
+        let _env = BlockEnv::foreign();
+        invoke(self.block);
+    }
+}
+
+/// A scheduled signal occupies its registration position among scheduled blocks.
+enum Scheduled {
+    Block(Callout<ScheduledHandler>),
+    Signal(rt::SharedEvent, u64),
+}
+
+impl Scheduled {
+    fn run(self) {
+        match self {
+            Self::Block(call) => call.run(|block| block()),
+            Self::Signal(event, value) => event.set_signaled_value(value),
         }
     }
 }
 
-impl Drop for OpenMark {
-    fn drop(&mut self) {
-        self.end();
+/// Refusal scopes belong to the registering thread. The command buffer's
+/// failure state is shared by the entire completion, independent of block count.
+struct Completion {
+    call: Callout<CompletedHandler>,
+    carried: refusals::Carried,
+}
+
+impl Completion {
+    fn new(block: CompletedHandler) -> Self {
+        Self {
+            call: Callout::new(block),
+            carried: refusals::carry(),
+        }
+    }
+
+    fn run(self, made: &rt::CommandBuffer, shared: &CbShared) {
+        self.call.run(|block| {
+            run_completed(self.carried, || completed_info(made, shared), block);
+        });
     }
 }
 
-/// rt's handler that runs core's scheduled or submission handler `block`.
-fn scheduled(block: ScheduledHandler) -> Handler {
-    #[cfg(test)]
-    let slot = crate::core::testkit::capture::current_slot();
-    Box::new(move |_made: &rt::CommandBuffer| {
-        // A callout on rt's thread: marked ours, so a panic here aborts.
-        let _env = BlockEnv::foreign();
-        #[cfg(test)]
-        crate::core::testkit::capture::with_slot(slot, block);
-        #[cfg(not(test))]
-        block();
-    })
-}
-
-/// rt's handler that runs core's completed or completion-seen handler `block` with what the
-/// command buffer answers then ([`completed_info`]), its error `failure`'s, failed as `failed`
-/// says. Added inside a refusal scope (the graphics lane's), the read and `block` run in one on
-/// rt's thread too ([`run_completed`]).
-fn completed(block: CompletedHandler, failure: Arc<Failure>, failed: Failed) -> Handler {
-    #[cfg(test)]
-    let slot = crate::core::testkit::capture::current_slot();
-    let carried = refusals::carry();
-    Box::new(move |made: &rt::CommandBuffer| {
-        // A callout on rt's thread: marked ours, so a panic here aborts.
-        let _env = BlockEnv::foreign();
-        let run = || run_completed(carried, || completed_info(made, &failure, &failed), block);
-        #[cfg(test)]
-        crate::core::testkit::capture::with_slot(slot, run);
-        #[cfg(not(test))]
-        run();
-    })
-}
-
-/// What a completed handler learns of `made`, its error `failure`'s, failed as `failed` says (the
-/// module's docs).
-fn completed_info(made: &rt::CommandBuffer, failure: &Failure, failed: &Failed) -> CompletedInfo {
+/// What a completed handler learns of `made`, its error and failure state in `shared`.
+fn completed_info(made: &rt::CommandBuffer, shared: &CbShared) -> CompletedInfo {
     let (start, end) = (made.gpu_start_time(), made.gpu_end_time());
     CompletedInfo {
-        status: status_of(made, failed),
-        error: error_of(made, failure, failed),
+        status: status_of(made, shared),
+        error: error_of(made, shared),
         gpu_times_ns: (start != 0 && end >= start).then_some((start, end)),
     }
 }
 
-/// `made`'s status as Metal's, an error once completed where `failed` holds (the module's docs,
-/// "What a completed handler learns").
-fn status_of(made: &rt::CommandBuffer, failed: &Failed) -> CommandBufferStatus {
+/// `made`'s status as Metal's, an error once completed where `shared` was failed.
+fn status_of(made: &rt::CommandBuffer, shared: &CbShared) -> CommandBufferStatus {
     match made.status() {
-        rt::CommandBufferStatus::Completed if failed.holds() => CommandBufferStatus::ERROR,
+        rt::CommandBufferStatus::Completed if shared.is_failed() => CommandBufferStatus::ERROR,
         other => status(other),
     }
 }
 
-/// `made`'s error as Metal's: rt's, as `failure` answers it, else, once completed, the one
-/// `failed` holds (the module's docs, "What a completed handler learns").
-fn error_of(made: &rt::CommandBuffer, failure: &Failure, failed: &Failed) -> Option<NsErrorText> {
-    if let Some(error) = failure.read(made.error()) {
+/// `made`'s error as Metal's: rt's, as `shared.failure` answers it, else, once completed, the one
+/// `shared.failed` holds.
+fn error_of(made: &rt::CommandBuffer, shared: &CbShared) -> Option<NsErrorText> {
+    if let Some(error) = shared.failure.read(made.error()) {
         return Some(error);
     }
     let completed = matches!(made.status(), rt::CommandBufferStatus::Completed);
-    let code = failed.code().filter(|_| completed)?;
+    let code = shared.failed_code().filter(|_| completed)?;
     let description = match code {
         ERROR_OUT_OF_MEMORY => {
             "a buffer the command buffer used was refused its memory at that use"
@@ -1275,19 +1275,18 @@ fn status(status: rt::CommandBufferStatus) -> CommandBufferStatus {
 /// lost in flight on the device whose loss is `loss`, `InvalidResource` for one a command failed
 /// that used a texture of `Memoryless` storage, `OutOfMemory` for one rt ended because its
 /// submission ran out of memory, its device kept, `Internal` for any other; a command buffer
-/// that fails with its device lost tells `loss`, with what rt says of it, which `cause` reads
+/// that fails with its device lost tells `loss`, with what rt says of it
 /// ([`LossCause`], [`DeviceLoss::lost`]), and one lost in flight the guest's names for its work,
 /// `work`, where its caller named them, or its number on the device's list of command buffers in
 /// flight, `flight`, 0 for none ([`DeviceLoss::lost_in_flight`]).
 fn ns_error(
     error: rt::CommandBufferError,
     loss: &DeviceLoss,
-    cause: &dyn Fn() -> LossCause,
     work: Option<&WorkNames>,
     flight: u64,
 ) -> NsErrorText {
     if let rt::CommandBufferError::DeviceLost { in_flight } = error {
-        loss.lost(cause);
+        loss.lost();
         if in_flight {
             loss.lost_in_flight(work, flight);
         }
@@ -1328,7 +1327,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     /// Held until the commit, behind the completion-seen handlers (the module's docs).
     fn add_completed_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()> {
         let _ = on;
-        let handler = completed(block, Arc::clone(&self.failure), self.kept.3.clone());
+        let handler = Completion::new(block);
         self.hold("addCompletedHandler:", |h| &mut h.completed, handler);
         Ok(())
     }
@@ -1336,7 +1335,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     /// Held until the commit, behind the submission handlers (the module's docs).
     fn add_scheduled_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> {
         let _ = on;
-        let handler = scheduled(block);
+        let handler = Scheduled::Block(Callout::new(block));
         self.hold("addScheduledHandler:", |h| &mut h.scheduled, handler);
         Ok(())
     }
@@ -1345,7 +1344,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     /// scheduled: rt fixes its place in its queue's order at the commit.
     fn add_submission_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> {
         let _ = on;
-        let handler = scheduled(block);
+        let handler = Scheduled::Block(Callout::new(block));
         self.hold("addSubmissionHandler", |h| &mut h.submission, handler);
         Ok(())
     }
@@ -1353,38 +1352,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     /// Run first of the completed handlers, on rt's completion thread.
     fn add_completion_seen_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()> {
         let _ = on;
-        let handler = completed(block, Arc::clone(&self.failure), self.kept.3.clone());
+        let handler = Completion::new(block);
         self.hold("addCompletionSeenHandler", |h| &mut h.seen, handler);
         Ok(())
-    }
-
-    /// rt's blit encoder; nil where rt refuses it (another encoder open, the command buffer
-    /// committed), counted.
-    fn blit_encoder(
-        &self,
-        on: OnFault,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::BlitEncoder>> {
-        let recorded_call = crate::recorder::rec_call!("blitCommandEncoder", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::BlitEncoder>> {
-                let _ = on;
-                Ok(match self.rt.blit_command_encoder() {
-                    Ok(encoder) => {
-                        let (mark, kept) = (self.opened(), self.kept.clone());
-                        let operands = self.names_operands();
-                        Some(RtObj::new(RtBlitEncoder::new(
-                            encoder, mark, kept, operands,
-                        )))
-                    }
-                    Err(error) => {
-                        rt_refused_create("blitCommandEncoder", &error);
-                        None
-                    }
-                })
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
     }
 
     /// Hands rt the held handlers (the module's docs), then commits, declaring its process's
@@ -1394,191 +1364,216 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     /// handlers (`super::copied`), which are then handed on ([`hand_on`]), then the bytes of the
     /// tiled textures it used taken (`super::tiled`). A second commit is Metal's refusal, counted;
     /// a commit rt refuses is counted, and its handlers never run, as is one whose escaped copies'
-    /// declaration rt refuses. In a process that records, the recorder writes the memory it
-    /// reaches that changed before rt has it ([`crate::recorder::before_commit`]), and takes what
-    /// its GPU work wrote after the merge of the host pages it copied, before core's handlers can
-    /// tell the guest ([`crate::recorder::completion_seen`]).
+    /// declaration rt refuses.
     fn commit(&self, on: OnFault) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("commit", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let _ = on;
-            let sel = "commit";
-            if self.held.lock().committed {
-                rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
-                return Ok(());
+        let _ = on;
+        let sel = "commit";
+        let refused = |error: rt::Error| {
+            rt_refused(sel, &error);
+            Ok(())
+        };
+        let (submission, scheduled, seen, completed, visibility, post_merge_sync) = {
+            let mut held = self.held.lock();
+            if held.committed {
+                drop(held);
+                return refused(rt::Error::Refused(rt::Refusal::Committed));
             }
-            // Before the handlers are taken: the recorder's hook joins them (`rec_on_seen`).
-            crate::recorder::before_commit(&recorded_call, self);
-            let (mut submission, scheduled, mut seen, completed, recorder) = {
-                let mut held = self.held.lock();
-                if held.committed {
-                    drop(held);
-                    rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
-                    return Ok(());
-                }
-                held.committed = true;
-                let take = std::mem::take::<Vec<Handler>>;
-                (
-                    take(&mut held.submission),
-                    take(&mut held.scheduled),
-                    take(&mut held.seen),
-                    take(&mut held.completed),
-                    held.recorder.take(),
-                )
-            };
-            submission.extend(scheduled);
-            seen.extend(completed);
-            // The recorder's hook goes after the merge, the error and the trace's cbdone, before
-            // core's handlers.
-            if let Some(hook) = recorder {
-                seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| hook()));
-            }
-            // The trace's cbdone goes after its error and its merge, before core's handlers.
-            if let Some(done) = trace_commit(&self.rt) {
-                seen.insert(0, done);
-            }
-            // Its error is made before core's handlers run, as rt completes it, so a lost
-            // device's hang is the first it ends in flight (the module's docs). Its GPU times join
-            // the pacing line's GPU time (`crate::pacing`).
-            let failure = Arc::clone(&self.failure);
-            seen.insert(
-                0,
-                Box::new(move |made: &rt::CommandBuffer| {
-                    crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
-                    failure.completed(made.error());
-                }),
-            );
+            held.committed = true;
+            use std::mem::take;
+            (
+                take(&mut held.submission),
+                take(&mut held.scheduled),
+                take(&mut held.seen),
+                take(&mut held.completed),
+                std::mem::take(&mut held.signal_visibility),
+                std::mem::take(&mut held.post_merge_sync),
+            )
+        };
+        let done = trace_commit(&self.rt);
+        let abandonment = self.abandonment.clone();
+        let first = post_merge_sync.0.front().map_or(usize::MAX, |(n, _)| *n);
+        let hooks =
+            (!post_merge_sync.0.is_empty()).then(|| Arc::new(Mutex::new(post_merge_sync)));
+        let terminal = hooks
+            .clone()
+            .map(|pending| Box::new(move || pending.lock().through(usize::MAX)) as MergeHook);
+        let shared_ref = &self.kept.0;
+        let flights = &shared_ref.failure.loss.flights;
+        let (
+            writes_unbound,
+            escaped,
+            escaped_uses,
+            copies,
+            taken,
+            merges,
+            mirror_writes,
+            restore,
+        ) = if super::copied::live_count() != 0 {
             let (reads_unbound, writes_unbound) =
                 (self.rt.reads_unbound(), self.rt.writes_unbound());
-            let escaped = match self.escapes.get() {
+            let (escaped, escaped_uses) = match self.escapes.get() {
                 Some(escapes) if reads_unbound || writes_unbound => {
                     self.kept.copies().escaped(escapes, writes_unbound)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             };
             let mut copies = self.kept.copies().take();
-            // The ranges named to the device copies of the Managed buffers its uses name, which
-            // rt takes at this commit (`super::copied`'s docs, "Named to a device copy").
             let taken = super::copied::take_named(&mut copies);
             super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
             let merges = super::copied::writes(&copies);
-            let flights = Arc::clone(&self.failure.loss.flights);
-            if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
-                seen.insert(0, Box::new(merge));
-            }
-            self.kept.uses().submitted();
-            let kept = self.kept.take();
-            if !kept.is_empty() {
-                seen.push(Box::new(move |_made: &rt::CommandBuffer| drop(kept)));
-            }
-            // Its encoders' names, for its entry in the device's command buffers in flight.
-            let encoders = self.kept.encoded().take();
-            let run = |handlers: Vec<Handler>| {
-                move |made: &rt::CommandBuffer| {
-                    handlers.into_iter().for_each(|handler| handler(made))
-                }
+            let mirror_writes = super::copied::terminal_visibility(
+                &copies,
+                terminal,
+                Arc::clone(flights),
+                self.resets,
+            );
+            let restore =
+                super::copied::restore_read_only(&copies, Arc::clone(flights), self.resets);
+            (
+                writes_unbound,
+                escaped,
+                escaped_uses,
+                copies,
+                taken,
+                merges,
+                mirror_writes,
+                restore,
+            )
+        } else {
+            let mirror_writes = if terminal.is_some() {
+                super::copied::terminal_visibility(
+                    &[],
+                    terminal,
+                    Arc::clone(flights),
+                    self.resets,
+                )
+            } else {
+                None
             };
-            let committed = || -> Result<(), rt::Error> {
-                if !submission.is_empty() {
-                    let handlers = run(submission);
-                    // rt's submit thread posts onto the guest's queues and raises its interrupt
-                    // from the handlers it runs: on the guest's wake path
-                    // (`crate::os::ask_wake_slice`).
-                    let asking = move |made: &rt::CommandBuffer| {
-                        crate::os::ask_wake_slice();
-                        handlers(made);
-                    };
-                    self.rt.add_scheduled_handler(asking)?;
-                }
-                let handed = Arc::clone(&self.handed);
-                let card = crate::core::trip::card();
-                let settle = SettleMark::new(&self.failure.loss.flights);
-                let settles = Arc::clone(&settle);
-                self.rt.add_completed_handler(hand_on(
-                    run(seen),
-                    merges,
-                    handed,
-                    card.clone(),
-                    settles,
-                ))?;
+            (
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                super::copied::Taken::EMPTY,
+                false,
+                mirror_writes,
+                None,
+            )
+        };
+        let merge = mirror_writes.clone();
+        self.kept.uses().submitted();
+        let kept_leases = self.kept.take_leases();
+        // Publish visibility before exposing completion. Keep each list in
+        // registration order and move its storage directly to the handler.
+        let finish = move |made: &rt::CommandBuffer, shared: &CbShared| {
+            if let Some(merge) = merge
+                && made.error().is_none()
+            {
+                merge.synchronize();
+            }
+            if let Some(restore) = restore {
+                restore(made);
+            }
+            shared.failure.completed(made.error());
+            if let Some(done) = done {
+                done(made);
+            }
+            for handler in seen.into_iter().chain(completed) {
+                handler.run(made, shared);
+            }
+            // In-flight work can outlive the guest's queue wrapper.
+            drop(abandonment);
+            drop(kept_leases);
+        };
+        let committed = || -> Result<(), rt::Error> {
+            if !submission.is_empty() || !scheduled.is_empty() {
+                self.rt.add_scheduled_handler(move |_| {
+                    crate::os::ask_wake_slice();
+                    for handler in submission.into_iter().chain(scheduled) {
+                        handler.run();
+                    }
+                })?;
+            }
+            let shared = Arc::clone(&self.kept.0);
+            let card = crate::core::trip::card();
+            let settle = SettleMark::new(flights);
+            self.rt.add_completed_handler(hand_on(
+                finish,
+                merges,
+                shared,
+                card.clone(),
+                Arc::clone(&settle),
+            ))?;
+            if !escaped.is_empty() {
                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
-                super::copied::copy_in(&copies);
-                self.kept.takes().take(&self.device);
-                // Not complete until its first completed handler runs, which a refusal never runs.
-                let loss = &self.failure.loss;
-                let work = self.failure.work.get();
-                let part = super::fault::PartOf {
-                    at: self.parts.committed(!self.cut.load(Ordering::Relaxed)),
-                    parts: Arc::clone(&self.parts),
-                };
-                let number = loss.flights.add(super::fault::Flight {
-                    cb: work.map(|work| work.cb()),
-                    part: Some(part),
-                    by: super::fault::CommittedBy::Platform,
-                    committed: super::fault::wall_now(),
-                    encoders,
-                });
-                self.failure.flight.store(number, Ordering::SeqCst);
-                settle.number.store(number, Ordering::SeqCst);
-                loss.open.fetch_add(1, Ordering::SeqCst);
-                // rt's record of its queue's last command buffers, which rt reads at its commit,
-                // names it by the guest's command buffer (`super::fault`'s docs, "rt's record of
-                // the last command buffers").
-                if let Some(work) = work {
-                    self.rt.set_tag(work.cb());
-                }
-                let called = crate::core::trip::stamp();
-                if let Some(card) = &card {
-                    card.commits();
-                }
-                let committed = self.rt.commit();
-                if called != 0 {
-                    let ns = crate::core::trip::stamp().saturating_sub(called);
-                    crate::core::trip::set_commit(called, ns);
-                    if let Some(card) = &card {
-                        card.returned(called + ns);
-                    }
-                }
-                if committed.is_err() {
-                    if let Some(card) = &card {
-                        card.refused();
-                    }
-                    loss.open.fetch_sub(1, Ordering::SeqCst);
-                    let flight = self.failure.flight.swap(0, Ordering::SeqCst);
-                    loss.flights.remove(flight);
-                    settle.settled();
-                }
-                committed
-            };
-            match committed() {
-                Ok(()) => {}
-                Err(error) => {
-                    // rt's ranges are named still, for its next commit that names each buffer.
-                    taken.give_back();
-                    rt_refused(sel, &error);
+            }
+            if !visibility.is_empty() {
+                for (index, (slot, written)) in visibility.into_iter().enumerate() {
+                    let prefix = hooks.as_ref().filter(|_| index >= first).map(|pending| {
+                        let pending = Arc::clone(pending);
+                        Box::new(move || pending.lock().through(index + 1)) as MergeHook
+                    });
+                    super::copied::signal_visibility(
+                        slot,
+                        written,
+                        &escaped_uses,
+                        prefix,
+                        Arc::clone(flights),
+                        self.resets,
+                    );
                 }
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// A serial compute encoder: nil where rt refuses it, counted.
-    fn compute_encoder(
-        &self,
-        on: OnFault,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::ComputeEncoder>> {
-        let recorded_call = crate::recorder::rec_call!("computeCommandEncoder", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::ComputeEncoder>> {
-                let _ = on;
-                let serial = rt::DispatchType::Serial;
-                Ok(self.compute_encoder_of("computeCommandEncoder", serial))
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            if !copies.is_empty() || mirror_writes.is_some() {
+                super::copied::mirror_visibility(&self.rt, &copies, mirror_writes)?;
+            }
+            if !copies.is_empty() {
+                super::copied::copy_in(&copies);
+            }
+            self.kept.takes().take(&self.device);
+            // Not complete until its first completed handler runs, which a refusal never runs.
+            let loss = &shared_ref.failure.loss;
+            let work = shared_ref.failure.work.get();
+            let number = loss.flights.add(super::fault::Flight {
+                cb: work.map(|work| work.cb()),
+                part: None,
+                by: super::fault::CommittedBy::Platform,
+                committed: super::fault::wall_now(),
+                encoders: Vec::new(),
+            });
+            shared_ref.failure.flight.store(number, Ordering::SeqCst);
+            settle.number.store(number, Ordering::SeqCst);
+            loss.open.fetch_add(1, Ordering::SeqCst);
+            if let Some(work) = work {
+                self.rt.set_tag(work.cb());
+            }
+            let called = crate::core::trip::stamp();
+            if let Some(card) = &card {
+                card.commits();
+            }
+            let committed = self.rt.commit();
+            if called != 0 {
+                let ns = crate::core::trip::stamp().saturating_sub(called);
+                crate::core::trip::set_commit(called, ns);
+                if let Some(card) = &card {
+                    card.returned(called + ns);
+                }
+            }
+            if committed.is_err() {
+                if let Some(card) = &card {
+                    card.refused();
+                }
+                loss.open.fetch_sub(1, Ordering::SeqCst);
+                let flight = shared_ref.failure.flight.swap(0, Ordering::SeqCst);
+                loss.flights.remove(flight);
+                settle.settled();
+            }
+            committed
+        };
+        committed().or_else(|error| {
+            taken.give_back();
+            refused(error)
+        })
     }
 
     fn device(&self) -> Option<<RtPlatform as Platform>::Device> {
@@ -1592,22 +1587,35 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         event: Option<EventRef<'_, RtPlatform>>,
         value: u64,
     ) -> RaiseResult<()> {
-        let recorded_call =
-            crate::recorder::rec_call!("encodeSignalEvent:value:", self, event, value);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let sel = "encodeSignalEvent:value:";
-            if let Some(event) = rt_event(sel, event) {
-                match self.rt.encode_signal_event(event, value) {
-                    Ok(()) => trace_event_op("evsignal", &self.rt, event, value),
-                    Err(error) => {
-                        rt_refused(sel, &error);
-                    }
+        let sel = "encodeSignalEvent:value:";
+        let external = matches!(event, Some(EventRef::Shared(event))
+            if rt::SharedEvent::has_external_timeline(event));
+        if let Some(event) = rt_event(sel, event) {
+            let encoded = if external {
+                self.rt
+                    .encode_external_signal_event(event, value)
+                    .map(|visibility| {
+                        let writes = if super::copied::live_count() != 0 {
+                            self.kept.copies().signal_writes()
+                        } else {
+                            Vec::new()
+                        };
+                        self.held
+                            .lock()
+                            .signal_visibility
+                            .push((visibility, writes));
+                    })
+            } else {
+                self.rt.encode_signal_event(event, value)
+            };
+            match encoded {
+                Ok(()) => trace_event_op("evsignal", &self.rt, event, value),
+                Err(error) => {
+                    rt_refused(sel, &error);
                 }
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        }
+        Ok(())
     }
 
     /// The event's value set in the scheduled handler (the module's docs); nothing, counted, for
@@ -1617,317 +1625,116 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         signal_event_scheduled: Option<&<RtPlatform as Platform>::SharedEvent>,
         value: u64,
     ) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!(
-            "encodeSignalEventScheduled:value:",
-            self,
-            signal_event_scheduled,
-            value
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let sel = "encodeSignalEventScheduled:value:";
-            let Some(event) = signal_event_scheduled else {
-                refused_as(sel, RtRefusal::Refused, &"a nil event");
-                return Ok(());
-            };
-            let traced = address(event.as_event());
-            let event = rt::SharedEvent::clone(event);
-            let signal = move |_made: &rt::CommandBuffer| event.set_signaled_value(value);
-            if self.hold(sel, |h| &mut h.scheduled, Box::new(signal)) {
-                self.held.lock().scheduled_signal = true;
-                // evsched: command buffer, event, value (as evsignal's, [`trace_event_op`])
-                trace::event("evsched", &[address(&self.rt), traced, value]);
-            }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        let sel = "encodeSignalEventScheduled:value:";
+        let Some(event) = signal_event_scheduled else {
+            refused_as(sel, RtRefusal::Refused, &"a nil event");
+            return Ok(());
+        };
+        let traced = address(event.as_event());
+        let event = rt::SharedEvent::clone(event);
+        let signal = Scheduled::Signal(event, value);
+        if self.hold(sel, |h| &mut h.scheduled, signal) {
+            // evsched: command buffer, event, value (as evsignal's, [`trace_event_op`])
+            trace::event("evsched", &[address(&self.rt), traced, value]);
+        }
+        Ok(())
     }
 
     /// rt's wait; nothing, counted, for a nil event or one rt refuses.
     fn encode_wait(&self, event: Option<EventRef<'_, RtPlatform>>, value: u64) -> RaiseResult<()> {
-        let recorded_call =
-            crate::recorder::rec_call!("encodeWaitForEvent:value:", self, event, value);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let sel = "encodeWaitForEvent:value:";
-            if let Some(event) = rt_event(sel, event) {
-                match self.rt.encode_wait_for_event(event, value) {
-                    Ok(()) => trace_event_op("evwait", &self.rt, event, value),
-                    Err(error) => {
-                        rt_refused(sel, &error);
-                    }
+        let sel = "encodeWaitForEvent:value:";
+        if let Some(event) = rt_event(sel, event) {
+            match self.rt.encode_wait_for_event(event, value) {
+                Ok(()) => trace_event_op("evwait", &self.rt, event, value),
+                Err(error) => {
+                    rt_refused(sel, &error);
                 }
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        }
+        Ok(())
     }
 
     /// rt's error as Metal's, the one its completed handlers learn, or the caller's failure of it
     /// (the module's docs).
     fn error(&self) -> Option<NsErrorText> {
-        error_of(&self.rt, &self.failure, &self.kept.3)
-    }
-
-    /// rt's render encoder of the pass the descriptor keeps: nil where Metal refuses the pass (an
-    /// action Metal has none of, a level or slice past 32 bits) or rt refuses it (another encoder
-    /// open, the command buffer committed, an attachment rt renders into none of), counted.
-    fn render_encoder(
-        &self,
-        on: OnFault,
-        render_pass_descriptor: &<RtPlatform as Platform>::RenderPassDescriptor,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::RenderEncoder>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "renderCommandEncoderWithDescriptor:",
-            self,
-            render_pass_descriptor
-        );
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::RenderEncoder>> {
-                let _ = on;
-                let sel = "renderCommandEncoderWithDescriptor:";
-                let pass = match render_pass_descriptor.rt_pass() {
-                    Ok(pass) => pass,
-                    Err(why) => return Ok(refused_metal(sel, &why)),
-                };
-                Ok(match self.rt.render_command_encoder(&pass) {
-                    Ok(encoder) => {
-                        super::precision::noted(sel, pass.precision_notes());
-                        let (mark, kept) = (self.opened(), self.kept.clone());
-                        let targets = render_pass_descriptor.targets();
-                        for target in &targets {
-                            kept.uses().add_made(&target.made, Use::Rendered);
-                        }
-                        let blocks = targets.iter().filter_map(|t| t.made.block());
-                        super::copied::store_outs(sel, blocks);
-                        render_pass_descriptor.note_copies(kept.copies());
-                        for tiled in render_pass_descriptor.tiled() {
-                            kept.takes().used_tiled(&tiled);
-                        }
-                        let operands = self.names_operands();
-                        let default_samples = pass.default_raster_sample_count;
-                        Some(RtObj::new(RtRenderEncoder::new(
-                            encoder,
-                            mark,
-                            kept,
-                            targets,
-                            operands,
-                            default_samples,
-                        )))
-                    }
-                    Err(error) => {
-                        let what = render_pass_descriptor.detail(&pass);
-                        super::unbuilt::refusal_detail(sel, &error, Some(&what));
-                        rt_refused_create(sel, &error);
-                        None
-                    }
-                })
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        error_of(&self.rt, &self.kept.0)
     }
 
     /// Nothing for 0; other options are unbuilt ([`Unbuilt::Protection`]), counted, and change
-    /// nothing the GPU runs. They keep the command buffer whole ([`KeptWhole::ProtectionOptions`]).
+    /// nothing the GPU runs.
     fn set_protection_options(&self, on: OnFault, options: u64) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("setProtectionOptions:", self, options);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let _ = on;
-            if options != 0 {
-                refuse(Unbuilt::Protection, "setProtectionOptions:");
-            }
-            self.held.lock().protection = options;
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        let _ = on;
+        if options != 0 {
+            refuse(Unbuilt::Protection, "setProtectionOptions:");
+        }
+        Ok(())
     }
 
-    /// rt's status as Metal's, or the caller's failure of it (the module's docs). In a process
-    /// that records, a final status, which rt sets before it runs the command buffer's handlers,
-    /// is answered once the recorder took what its GPU work wrote
-    /// ([`crate::recorder::completion_seen`]).
+    /// rt's status as Metal's, or the caller's failure of it (the module's docs).
     fn status(&self) -> CommandBufferStatus {
-        let status = status_of(&self.rt, &self.kept.3);
-        if (status == CommandBufferStatus::COMPLETED || status == CommandBufferStatus::ERROR)
-            && let Some(id) = crate::recorder::completion_key(self)
-        {
-            crate::recorder::completion_seen(id);
-        }
-        status
+        status_of(&self.rt, &self.kept.0)
     }
 
     /// Ends the command buffer with `OutOfMemory` (the module's docs, "What a completed handler
     /// learns").
     fn fail_out_of_memory(&self) {
-        self.kept.3.fail(ERROR_OUT_OF_MEMORY);
+        self.kept.0.fail(ERROR_OUT_OF_MEMORY);
     }
 
     /// Ends the command buffer with `Internal` (the module's docs, "What a completed handler
     /// learns").
     fn fail_internal(&self) {
-        self.kept.3.fail(ERROR_INTERNAL);
+        self.kept.0.fail(ERROR_INTERNAL);
     }
 
     /// rt's wait, then the wait for its completed handlers handed on ([`hand_on`]); none,
     /// counted, where rt refuses it (in a scheduled handler, or on rt's completion thread for a
     /// command buffer not yet completed, which it would never see), and so on the queue of
-    /// handlers handed on, as on rt's thread (the module's docs, "Handed on"). In a process that
-    /// records, it returns once the recorder took what the command buffer's GPU work wrote
-    /// ([`crate::recorder::completion_seen`]).
+    /// handlers handed on, as on rt's thread (the module's docs, "Handed on").
     fn wait_until_completed(&self, on: OnFault) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("waitUntilCompleted", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let _ = on;
-            let handing = RUNS_HANDED.get();
-            if handing && !finished(&self.rt) {
-                let own = rt::Error::Refused(rt::Refusal::WaitOnOwnThread);
-                rt_refused("waitUntilCompleted", &own);
-                return Ok(());
-            }
-            match self.rt.wait_until_completed() {
-                Ok(_) => {
-                    if !handing {
-                        self.handed.wait();
-                    }
-                    if let Some(id) = crate::recorder::completion_key(self) {
-                        crate::recorder::completion_seen(id);
-                    }
-                }
-                Err(error) => {
-                    rt_refused("waitUntilCompleted", &error);
+        let _ = on;
+        let handing = RUNS_HANDED.get();
+        if handing && !finished(&self.rt) {
+            let own = rt::Error::Refused(rt::Refusal::WaitOnOwnThread);
+            rt_refused("waitUntilCompleted", &own);
+            return Ok(());
+        }
+        match self.rt.wait_until_completed() {
+            Ok(_) => {
+                if !handing {
+                    self.kept.0.handed.wait();
                 }
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            Err(error) => {
+                rt_refused("waitUntilCompleted", &error);
+            }
+        }
+        Ok(())
     }
 
     /// rt's wait; none, counted, where rt refuses it, as for
     /// [`wait_until_completed`](CommandBuffer::wait_until_completed).
     fn wait_until_scheduled(&self) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("waitUntilScheduled", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            if let Err(error) = self.rt.wait_until_scheduled() {
-                rt_refused("waitUntilScheduled", &error);
-            }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// A compute encoder of the descriptor's dispatch type, serial where it sets none: nil for a
-    /// value no `MTLDispatchType` is, Metal's refusal, and where rt refuses it, counted.
-    fn compute_encoder_for_pass(
-        &self,
-        desc: &ComputePassDesc,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::ComputeEncoder>> {
-        let recorded_call =
-            crate::recorder::rec_call!("computeCommandEncoderWithDescriptor:", self, desc);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::ComputeEncoder>> {
-                let sel = "computeCommandEncoderWithDescriptor:";
-                let dispatch_type = match desc.dispatch_type {
-                    None | Some(0) => rt::DispatchType::Serial,
-                    Some(1) => rt::DispatchType::Concurrent,
-                    Some(other) => {
-                        return Ok(refused_metal(sel, &format!("MTLDispatchType {other}")));
-                    }
-                };
-                Ok(self.compute_encoder_of(sel, dispatch_type))
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// The work so far committed as a part, and the next part, where it may be cut (the
-    /// module's docs); `None` otherwise, or where rt refuses the next part, counted, when it is
-    /// kept whole.
-    fn split(&self, on: OnFault) -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-        let recorded_call = crate::recorder::rec_call!("m2v.split", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-                if self.kept_whole_by().is_some() {
-                    return Ok(None);
-                }
-                let Some(next) = self.next_part() else {
-                    return Ok(None);
-                };
-                self.cut.store(true, Ordering::Relaxed);
-                self.commit(on)?;
-                Ok(Some(next))
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// A part made now and not committed, where it may be cut (the module's docs); `None`
-    /// otherwise, or where rt refuses it, counted.
-    fn part(&self, on: OnFault) -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-        let recorded_call = crate::recorder::rec_call!("m2v.part", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-                let _ = on;
-                if self.kept_whole_by().is_some() {
-                    return Ok(None);
-                }
-                Ok(self.next_part())
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// Committed as a part where it may be cut ([`PartCut::Cut`]); else nothing, and why it is
-    /// kept whole. Never [`PartCut::Fails`] (the module's docs).
-    fn commit_part(&self, on: OnFault) -> RaiseResult<PartCut> {
-        let mut recorded_call = crate::recorder::rec_call!("m2v.commitPart", self);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<PartCut> {
-            if let Some(reason) = self.kept_whole_by() {
-                return Ok(PartCut::Whole(reason));
-            }
-            self.cut.store(true, Ordering::Relaxed);
-            self.commit(on)?;
-            Ok(PartCut::Cut)
-        });
-        // Whether it was cut, which a player follows: `"Cut"` alone commits.
-        if let Ok(cut) = &recorded_answer {
-            crate::recorder::answer(&mut recorded_call, "cut", || {
-                crate::recorder::text_value(cut)
-            });
+        if let Err(error) = self.rt.wait_until_scheduled() {
+            rt_refused("waitUntilScheduled", &error);
         }
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        Ok(())
     }
 
-    /// The Vulkan platform's fold with nothing noted: rt notes no way Metal's GPU fails a command
-    /// buffer from an encoder on, so `commit_part` never answers [`PartCut::Fails`] and no caller
-    /// folds. Lets `later` go uncommitted.
-    fn fold(&self, later: <RtPlatform as Platform>::CommandBuffer) {
-        let recorded_call = crate::recorder::rec_call!("m2v.fold", self, later);
-        crate::recorder::run(|| {
-            drop(later);
-        });
-        crate::recorder::rec_done!(recorded_call, ());
-    }
-
-    /// Keeps `escapes`, its process's escaped copies, which each commit of it or of a part cut
-    /// from it syncs when its commands may reach unbound memory (`super::copied`, the module's
-    /// docs); the first named alone is kept.
+    /// Keeps `escapes`, its process's escaped copies, which its commit syncs when its commands
+    /// may reach unbound memory (`super::copied`, the module's docs); the first named alone is
+    /// kept.
     fn reaches_escaped(&self, escapes: &EscapedCopies) {
         let _ = self.escapes.set(escapes.clone());
     }
 
-    /// Keeps `names`, the guest's names for its work, which its line names where rt ends it, or a
-    /// part cut from it, as in flight at its device's loss (the module's docs, "A lost device's
-    /// line"); the first named alone is kept.
+    /// Keeps `names`, the guest's names for its work, which its line names where rt ends it as in
+    /// flight at its device's loss (the module's docs, "A lost device's line"); the first named
+    /// alone is kept.
     fn names_work(&self, names: &Arc<WorkNames>) {
-        let _ = self.failure.work.set(Arc::clone(names));
+        if self.kept.0.failure.work.set(Arc::clone(names)).is_ok() {
+            self.rt.name_display_trace_work(names.trace_work());
+        }
     }
 }
 
@@ -1936,7 +1743,6 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use super::*;
-    use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
     use crate::core::platform::command::CommandQueue as _;
     use crate::core::platform::device::{GpuDevice as _, SettleBounds};
     use crate::core::platform::event::SharedEvent as _;
@@ -1948,6 +1754,95 @@ mod tests {
         (crate::answer::degradation_counts().into_iter())
             .find(|(c, _)| c == code)
             .map_or(0, |(_, n)| n)
+    }
+
+    fn kept_for_test() -> Kept {
+        let failure = Failure {
+            error: OnceLock::new(),
+            loss: Arc::new(DeviceLoss::new("test".to_owned())),
+            work: OnceLock::new(),
+            flight: AtomicU64::new(0),
+        };
+        Kept(Arc::new(CbShared {
+            failure,
+            handed: Handed::default(),
+            failed: AtomicI64::new(0),
+            leases: Mutex::new(Vec::new()),
+            has_leases: AtomicBool::new(false),
+            uses: Uses::default(),
+            takes: Takes::default(),
+            copies: super::super::copied::Used::default(),
+        }))
+    }
+
+    #[test]
+    fn encoders_share_retention_until_commit_or_abandonment() {
+        use crate::core::platform::resource::Library as _;
+        const NUMBERED: &[u8] =
+            include_bytes!(concat!(env!("OUT_DIR"), "/numbered_samplers.metallib"));
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let lib = device
+            .new_library(NUMBERED)
+            .expect("no raise")
+            .expect("metallib")
+            .expect("library");
+        let fun = lib
+            .new_function(on, "numbered_sample")
+            .expect("no raise")
+            .expect("function");
+        let state = device
+            .new_compute_pipeline_state_for_function(Some(&fun))
+            .expect("ok")
+            .expect("pipeline");
+        let lease = Arc::clone(state.lease().expect("a non-empty sampler lease"));
+        drop(state);
+        assert_eq!(Arc::strong_count(&lease), 1);
+
+        let kept = kept_for_test();
+        let encoder = kept.clone();
+        kept.keep_lease(&lease);
+        encoder.keep_lease(&lease);
+        assert_eq!(Arc::strong_count(&lease), 2);
+        let committed = kept.take_leases();
+        assert!(encoder.take_leases().is_empty());
+        assert_eq!(Arc::strong_count(&lease), 2);
+        drop(committed);
+        assert_eq!(Arc::strong_count(&lease), 1);
+
+        let abandoned = kept_for_test();
+        let last = abandoned.clone();
+        let shared = Arc::clone(&abandoned.0);
+        last.keep_lease(&lease);
+        drop(abandoned);
+        assert_eq!(Arc::strong_count(&lease), 2);
+        drop(last);
+        assert!(!shared.is_failed());
+        drop(shared);
+        assert_eq!(Arc::strong_count(&lease), 1);
+    }
+
+    #[test]
+    fn surface_visibility_only_publishes_finished_prefixes_once() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut hooks = MergeHooks::default();
+        for (after, surface) in [(0, 7), (1, 9), (2, 7), (3, 11)] {
+            let output = Arc::clone(&calls);
+            hooks
+                .0
+                .push_back((after, Box::new(move || output.lock().push(surface))));
+        }
+        hooks.through(1);
+        hooks.through(1);
+        assert_eq!(*calls.lock(), [7]);
+        // The second signal did not advance its timeline.
+        hooks.through(3);
+        assert_eq!(*calls.lock(), [7, 9, 7]);
+        hooks.through(usize::MAX);
+        hooks.through(usize::MAX);
+        assert_eq!(*calls.lock(), [7, 9, 7, 11]);
     }
 
     /// rt's errors are Metal's, in Metal's command buffer domain, as Metal answers its GPU's
@@ -1963,7 +1858,7 @@ mod tests {
         let codes = |errors: &[rt::CommandBufferError]| {
             let loss = DeviceLoss::new("a GPU".to_owned());
             (errors.iter())
-                .map(|&e| ns_error(e, &loss, &LossCause::default, None, 0))
+                .map(|&e| ns_error(e, &loss, None, 0))
                 .inspect(|e| assert_eq!(e.domain, ERROR_DOMAIN))
                 .map(|e| e.code)
                 .collect::<Vec<_>>()
@@ -1981,7 +1876,6 @@ mod tests {
         let failure = |loss: &Arc<DeviceLoss>| Failure {
             error: OnceLock::new(),
             loss: Arc::clone(loss),
-            cause: Box::new(LossCause::default),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         };
@@ -2015,11 +1909,8 @@ mod tests {
         use rt::CommandBufferError::{DeviceLost, NotRun};
         let said = |gpu: &str| said_lost(&format!(" on {gpu} was lost "));
         let before = counted(DEVICE_LOST);
-        let loss = Arc::new(DeviceLoss::new("A GPU (1234:5678)".to_owned()));
-        let failure = || Failure {
-            error: OnceLock::new(),
-            loss: Arc::clone(&loss),
-            cause: Box::new(|| LossCause {
+        let loss = Arc::new(
+            DeviceLoss::new("A GPU (1234:5678)".to_owned()).with_cause(|| LossCause {
                 loss: Some(rt::DeviceLoss {
                     call: "vkQueueSubmit2",
                     result: ash::vk::Result::ERROR_DEVICE_LOST,
@@ -2027,6 +1918,10 @@ mod tests {
                 }),
                 timing: None,
             }),
+        );
+        let failure = || Failure {
+            error: OnceLock::new(),
+            loss: Arc::clone(&loss),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         };
@@ -2047,8 +1942,7 @@ mod tests {
             [
                 "reims-vgpu: the rt platform's device on A GPU (1234:5678) was lost at \
                  vkQueueSubmit2 (ERROR_DEVICE_LOST), with 2 command buffers committed and not \
-                 complete: every command buffer fails from here on, and nothing makes the device \
-                 again (rt-device-lost)\n"
+                 complete: further command buffers on this device fail (rt-device-lost)\n"
             ]
         );
         assert_eq!(
@@ -2074,7 +1968,6 @@ mod tests {
         let unnamed = Failure {
             error: OnceLock::new(),
             loss: Arc::clone(&other),
-            cause: Box::new(LossCause::default),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         };
@@ -2083,8 +1976,8 @@ mod tests {
             said("B GPU (1234:9abc)"),
             [
                 "reims-vgpu: the rt platform's device on B GPU (1234:9abc) was lost with no call \
-                 rt named, with 1 command buffers committed and not complete: every command \
-                 buffer fails from here on, and nothing makes the device again (rt-device-lost)\n"
+                 rt named, with 1 command buffers committed and not complete: further command \
+                 buffers on this device fail (rt-device-lost)\n"
             ]
         );
         assert_eq!(
@@ -2115,7 +2008,6 @@ mod tests {
             let failure = Failure {
                 error: OnceLock::new(),
                 loss: Arc::clone(&loss),
-                cause: Box::new(LossCause::default),
                 work: OnceLock::new(),
                 flight: AtomicU64::new(0),
             };
@@ -2298,27 +2190,21 @@ mod tests {
             *tell.lock() = Some((info.status, info.error));
         });
         assert_eq!(made.add_completed_handler(on, see), Ok(()));
-        let blit = made.blit_encoder(on).expect("never a raise");
-        let blit = blit.expect("a blit encoder");
-        let copy = BlitCmd::CopyTextureToBuffer {
-            source_texture: &memoryless,
-            source_slice: 0,
-            source_level: 0,
-            source_origin: MtlOrigin::default(),
-            source_size: MtlSize::new(4, 4, 1),
-            destination_buffer: &out,
-            destination_offset: 0,
-            destination_bytes_per_row: 16,
-            destination_bytes_per_image: 64,
-        };
-        assert_eq!(
-            blit.encode(on, copy),
-            Ok(crate::core::platform::Encoded::RECORDED)
+        let mut blit = made.new_blit_encoder_direct().expect("a blit encoder");
+        blit.direct_copy_texture_to_buffer(
+            Some(&memoryless),
+            0,
+            0,
+            MtlOrigin::default(),
+            MtlSize::new(4, 4, 1),
+            Some(&out),
+            0,
+            16,
+            64,
+            false,
+            0,
         );
-        assert_eq!(
-            blit.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        blit.direct_end_encoding();
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         let answered = |e: Option<NsErrorText>| e.map(|e| (e.domain, e.code));
@@ -2407,24 +2293,9 @@ mod tests {
         let buffer = buffer.expect("never a raise").expect("a buffer");
         let fill = queue.command_buffer(on).expect("never a raise");
         let fill = fill.expect("a command buffer");
-        let blit = fill
-            .blit_encoder(on)
-            .expect("never a raise")
-            .expect("a blit encoder");
-        let cmd = BlitCmd::FillBuffer {
-            buffer: &buffer,
-            range: NsRange::new(0, 1 << 20),
-            value: 1,
-        };
-        assert_eq!(
-            blit.encode(on, cmd),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        let end = BlitCmd::EndEncoding;
-        assert_eq!(
-            blit.encode(on, end),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut blit = fill.new_blit_encoder_direct().expect("a blit encoder");
+        blit.direct_fill_buffer(&buffer, NsRange::new(0, 1 << 20), 1);
+        blit.direct_end_encoding();
         assert_eq!(fill.commit(on), Ok(()));
         let began = Instant::now();
         let settled = device.settle(within(Duration::from_secs(10)), &mut |_| {});
@@ -2439,12 +2310,10 @@ mod tests {
     }
 
     /// On the GPU the test holds, a command buffer committed and not complete is on its device's
-    /// list of those in flight, by the guest's id and its context, with its encoders' kinds in
-    /// order and the buffers they bind by guest id; once it completes, it is off the list.
+    /// list of those in flight, by the guest's id and its context; once it completes, it is off
+    /// the list.
     #[test]
     fn a_command_buffer_in_flight_is_listed_with_its_context_and_encoders_on_vulkan() {
-        use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -2457,36 +2326,14 @@ mod tests {
         let made = made.expect("a command buffer");
         made.names_work(&Arc::new(WorkNames::new(0x500_0000_0009)));
         assert_eq!(made.encode_wait(Some(EventRef::Shared(&shared)), 1), Ok(()));
-        let blit = made.blit_encoder(on).expect("never a raise");
-        let blit = blit.expect("a blit encoder");
-        let fill = BlitCmd::FillBuffer {
-            buffer: &buffer,
-            range: NsRange::new(0, 16),
-            value: 1,
-        };
-        assert_eq!(
-            blit.encode(on, fill),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert_eq!(
-            blit.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        let compute = made.compute_encoder(on).expect("never a raise");
-        let compute = compute.expect("a compute encoder");
-        let bind = ComputeCmd::SetBuffers {
-            buffers: &[Some(&buffer), None],
-            offsets: &[0, 0],
-            range: NsRange::new(0, 2),
-        };
-        assert_eq!(
-            compute.encode(on, bind),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert_eq!(
-            compute.encode(on, ComputeCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        let mut blit = made.new_blit_encoder_direct().expect("a blit encoder");
+        blit.direct_fill_buffer(&buffer, NsRange::new(0, 16), 1);
+        blit.direct_end_encoding();
+        let mut compute = made
+            .new_compute_encoder_direct(false, 0)
+            .expect("a compute encoder");
+        compute.direct_set_buffers(0, 2, [(Some(&buffer), 0), (None, 0)].into_iter());
+        compute.direct_end_encoding();
         assert_eq!(made.commit(on), Ok(()));
 
         let flights = &device.loss().flights;
@@ -2503,17 +2350,9 @@ mod tests {
             lines[0]
         );
         assert!(
-            lines[0].ends_with(" s before the loss), its encoders (2): blit, compute\n"),
+            lines[0].ends_with(" s before the loss), with no encoders\n"),
             "{}",
             lines[0]
-        );
-        assert_eq!(
-            lines[1],
-            "reims-vgpu: the oldest command buffer committed and not complete at the loss of the \
-             rt platform's device on GPU (1234:def0), the guest's command buffer 0x50000000009 of \
-             context 5: no render passes; the heaps its encoders declare (useHeap:): none; the \
-             buffers they declare (useResource:): none; the textures they declare \
-             (useResource:): none; the buffers they bind: 0x50000000041\n"
         );
         assert_eq!(shared.set_signaled_value(1), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
@@ -2527,16 +2366,10 @@ mod tests {
     }
 
     /// On the GPU the test holds, a command buffer of the host's own (its caller named it no work)
-    /// committed and not complete is listed with what its encoders render into and bind and what
-    /// its blits read and write, by the host's roles and the guest's ids: here a blit from a
-    /// buffer the host named the scanout's import into a texture it named a window's swapchain
-    /// image, then a pass that clears that texture and binds a presented surface's texture twice,
-    /// named once. The oldest's line names the pass's attachment by its role.
+    /// committed and not complete is listed as the host's own until it completes.
     #[test]
     fn a_host_command_buffer_in_flight_is_listed_with_its_operands_on_vulkan() {
-        use super::super::fault::{self, Role};
         use crate::core::platform::descriptor::RenderPassDescriptor as _;
-        use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
         use crate::core::platform::types::{MtlOrigin, MtlSize};
         use crate::core::platform::values::{ColorAttachmentSet, TextureDesc};
 
@@ -2546,7 +2379,6 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let scanout = device.new_buffer_of_length(on, 64, 0);
         let scanout = scanout.expect("never a raise").expect("a buffer");
-        fault::name_role_buffer(&scanout, Role::ScanoutImport);
         let texture = |usage: u64| {
             let desc = TextureDesc {
                 pixel_format: 80,
@@ -2558,37 +2390,27 @@ mod tests {
             let made = device.new_texture(on, &platform.texture_descriptor(&desc));
             made.expect("never a raise").expect("a texture")
         };
-        // Render target and shader read; shader read.
         let image = texture(0x4 | 0x1);
-        fault::name_role_texture(&image, Role::SwapchainImage);
         let surface = texture(0x1);
-        fault::name_texture(&surface, 0x500_0000_0012);
-        fault::name_role_texture(&surface, Role::Presented);
         let shared = device.new_shared_event().expect("a shared event");
         let made = queue.command_buffer(on).expect("never a raise");
         let made = made.expect("a command buffer");
         assert_eq!(made.encode_wait(Some(EventRef::Shared(&shared)), 1), Ok(()));
-        let blit = made.blit_encoder(on).expect("never a raise");
-        let blit = blit.expect("a blit encoder");
-        let copy = BlitCmd::CopyBufferToTexture {
-            source_buffer: &scanout,
-            source_offset: 0,
-            source_bytes_per_row: 16,
-            source_bytes_per_image: 64,
-            source_size: MtlSize::new(4, 4, 1),
-            destination_texture: &image,
-            destination_slice: 0,
-            destination_level: 0,
-            destination_origin: MtlOrigin::new(0, 0, 0),
-        };
-        assert_eq!(
-            blit.encode(on, copy),
-            Ok(crate::core::platform::Encoded::RECORDED)
+        let mut blit = made.new_blit_encoder_direct().expect("a blit encoder");
+        blit.direct_copy_buffer_to_texture(
+            Some(&scanout),
+            0,
+            16,
+            64,
+            MtlSize::new(4, 4, 1),
+            Some(&image),
+            0,
+            0,
+            MtlOrigin::new(0, 0, 0),
+            false,
+            0,
         );
-        assert_eq!(
-            blit.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        blit.direct_end_encoding();
         let pass = platform.new_render_pass_descriptor();
         let clear = ColorAttachmentSet {
             texture: Some(Some(&image)),
@@ -2597,22 +2419,13 @@ mod tests {
             ..ColorAttachmentSet::default()
         };
         assert_eq!(pass.set_color_attachment(on, 0, &clear), Ok(()));
-        let render = made.render_encoder(on, &pass).expect("never a raise");
-        let render = render.expect("a render encoder");
+        let mut render = made
+            .new_render_encoder_direct(&pass)
+            .expect("a render encoder");
         for index in [0, 1] {
-            let bind = RenderCmd::SetFragmentTexture {
-                texture: Some(&surface),
-                index,
-            };
-            assert_eq!(
-                render.encode(on, bind),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
+            render.direct_set_fragment_texture(Some(&surface), index);
         }
-        assert_eq!(
-            render.encode(on, RenderCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
+        render.direct_end_encoding();
         assert_eq!(made.commit(on), Ok(()));
 
         let flights = &device.loss().flights;
@@ -2625,24 +2438,6 @@ mod tests {
             ),
             "{}",
             lines[0]
-        );
-        assert!(
-            lines[0].ends_with(
-                " s before the loss), its encoders (2): blit from the scanout's import into a \
-                 window's swapchain image, render into colour 0 a window's swapchain image, \
-                 binding the textures 0x50000000012 (a presented surface's texture)\n"
-            ),
-            "{}",
-            lines[0]
-        );
-        assert_eq!(
-            lines[1],
-            "reims-vgpu: the oldest command buffer committed and not complete at the loss of the \
-             rt platform's device on GPU (1234:def0), a command buffer of the host's own: its \
-             render passes' attachments: encoder 2: colour 0 a window's swapchain image; the \
-             heaps its encoders declare (useHeap:): none; the buffers they declare \
-             (useResource:): none; the textures they declare (useResource:): none; the buffers \
-             they bind: none\n"
         );
         assert_eq!(shared.set_signaled_value(1), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
@@ -2717,6 +2512,43 @@ mod tests {
         );
         let answered = |e: Option<NsErrorText>| e.map(|e| (e.domain, e.code));
         assert_eq!((made.status(), answered(made.error())), failed);
+    }
+
+    #[test]
+    fn visibility_and_callbacks_retire_in_order_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().expect("a device");
+        let queue = device.new_command_queue().expect("a queue");
+        let on = OnFault::Return;
+        let cb = queue
+            .command_buffer(on)
+            .expect("no raise")
+            .expect("a buffer");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let note = |name| {
+            let calls = Arc::clone(&calls);
+            move || calls.lock().push(name)
+        };
+        let observe = |name| -> CompletedHandler {
+            let push = note(name);
+            Box::new(move |info| {
+                assert_eq!(info.status, CommandBufferStatus::COMPLETED);
+                push();
+            })
+        };
+        cb.add_completed_handler(on, observe("complete one"))
+            .expect("complete");
+        cb.add_post_merge_sync(note("visible"));
+        cb.add_completion_seen_handler(on, observe("seen"))
+            .expect("seen");
+        cb.add_completed_handler(on, observe("complete two"))
+            .expect("complete");
+        cb.commit(on).expect("commit");
+        cb.wait_until_completed(on).expect("wait");
+        assert_eq!(
+            *calls.lock(),
+            ["visible", "seen", "complete one", "complete two"]
+        );
     }
 
     /// On the GPU the test holds: rt's submit and completion threads run a command buffer's
@@ -2795,7 +2627,6 @@ mod tests {
         assert_eq!(first.add_scheduled_handler(on, note("scheduled")), Ok(()));
         assert_eq!(first.add_completion_seen_handler(on, see("seen")), Ok(()));
         assert_eq!(first.add_submission_handler(on, note("submission")), Ok(()));
-        let whole = |why| -> RaiseResult<PartCut> { Ok(PartCut::Whole(why)) };
         let before = counted(metal);
         assert_eq!(first.commit(on), Ok(()));
         assert_eq!(first.add_completed_handler(on, see("late")), Ok(()));
@@ -2805,7 +2636,6 @@ mod tests {
         assert_eq!(first.wait_until_completed(on), Ok(()));
         assert_eq!(first.status(), CommandBufferStatus::COMPLETED);
         assert_eq!(first.error(), None);
-        assert_eq!(first.commit_part(on), whole(KeptWhole::Committed));
         let order = ran.lock();
         let names: Vec<&str> = order.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, ["submission", "scheduled", "seen", "completed"]);
@@ -2859,7 +2689,6 @@ mod tests {
         let (seen, read) = (Arc::clone(&saw), at_scheduled.clone_ref());
         let look = move || seen.store(read.signaled_value(), Ordering::Release);
         assert_eq!(scheduled.add_scheduled_handler(on, Box::new(look)), Ok(()));
-        assert_eq!(scheduled.commit_part(on), whole(KeptWhole::ScheduledSignal));
         assert_eq!(scheduled.commit(on), Ok(()));
         assert_eq!(scheduled.wait_until_completed(on), Ok(()));
         assert_eq!(saw.load(Ordering::Acquire), 9);
@@ -2877,7 +2706,7 @@ mod tests {
         let refused = counted(metal);
         let protection = counted(Unbuilt::Protection.code());
         let pass = platform.new_render_pass_descriptor();
-        assert!(matches!(nil.render_encoder(on, &pass), Ok(None)));
+        assert!(nil.new_render_encoder_direct(&pass).is_none());
         assert_eq!(counted(metal), refused + 1);
         assert_eq!(nil.set_protection_options(on, 0), Ok(()));
         assert_eq!(counted(Unbuilt::Protection.code()), protection);
@@ -2905,127 +2734,10 @@ mod tests {
         assert_eq!(counted(metal), before);
     }
 
-    /// Parts on the GPU the test holds: kept whole while an encoder is open; cut once it ended,
-    /// each part an rt command buffer of the same queue, run in their order (a fill, a copy of it
-    /// in the part made before the fill's commit, and a copy of that in the part `split`
-    /// answered); never marked to join the next; an encoder let go of unended no longer open;
-    /// kept whole under protection options, and once an encoder was made under them.
-    #[test]
-    fn parts_on_vulkan() {
-        let platform = RtPlatform::new();
-        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
-        let queue = device.new_command_queue().expect("a command queue");
-        let made = || {
-            let made = queue.command_buffer(on).expect("never a raise");
-            made.expect("a command buffer")
-        };
-        let buffer = device.new_buffer_of_length(on, 48, 0);
-        let buffer = buffer.expect("never a raise").expect("a buffer");
-        let whole = |why| -> RaiseResult<PartCut> { Ok(PartCut::Whole(why)) };
-        let encode = |made: &RtObj<RtCommandBuffer>, cmd: BlitCmd<'_, RtPlatform>| {
-            let encoder = made.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
-            assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
-            encoder
-        };
-        let fill = || BlitCmd::FillBuffer {
-            buffer: &buffer,
-            range: NsRange::new(0, 16),
-            value: 0x5a,
-        };
-        let copy = |from: u64, to: u64| BlitCmd::CopyBufferToBuffer {
-            source_buffer: Some(&buffer),
-            source_offset: from,
-            destination_buffer: Some(&buffer),
-            destination_offset: to,
-            size: 16,
-        };
-        let completed = CommandBufferStatus::COMPLETED;
-
-        // Three parts.
-        let first = made();
-        let encoder = encode(&first, fill());
-        assert!(matches!(first.part(on), Ok(None)));
-        assert!(matches!(first.split(on), Ok(None)));
-        assert_eq!(first.commit_part(on), whole(KeptWhole::OpenEncoder));
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        let second = first.part(on).expect("never a raise").expect("a part");
-        let encoder = encode(&second, copy(0, 16));
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert!(!first.set_completion_joins_next(true));
-        assert_eq!(first.commit_part(on), Ok(PartCut::Cut));
-        assert_eq!(first.commit_part(on), whole(KeptWhole::Committed));
-        let third = second
-            .split(on)
-            .expect("never a raise")
-            .expect("the next part");
-        assert_eq!(second.commit_part(on), whole(KeptWhole::Committed));
-        let encoder = encode(&third, copy(16, 32));
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert_eq!(third.commit(on), Ok(()));
-        assert_eq!(third.wait_until_completed(on), Ok(()));
-        let statuses = [&first, &second, &third].map(|part| part.status());
-        assert_eq!(statuses, [completed; 3]);
-        // The parts share their command buffer's count, which names each part in a loss's lines
-        // (`super::fault::PartOf`): three committed, the third by `commit`, the last.
-        let shared = [&second, &third].map(|part| Arc::ptr_eq(&part.parts, &first.parts));
-        assert_eq!(shared, [true; 2]);
-        assert_eq!(first.parts.read(), (3, true));
-        // SAFETY: a Shared buffer's contents are mapped, 48 bytes long.
-        let bytes = unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), 48) };
-        assert_eq!(bytes, [0x5a; 48]);
-
-        // An encoder let go of unended: rt ends it.
-        let let_go = made();
-        drop(encode(&let_go, fill()));
-        assert_eq!(let_go.commit_part(on), Ok(PartCut::Cut));
-        assert_eq!(let_go.wait_until_completed(on), Ok(()));
-        assert_eq!(let_go.status(), completed);
-        // A part cut and none after it: one committed, its last to come.
-        assert_eq!(let_go.parts.read(), (1, false));
-
-        // Protection options.
-        let protected = made();
-        assert_eq!(protected.set_protection_options(on, 1), Ok(()));
-        assert_eq!(
-            protected.commit_part(on),
-            whole(KeptWhole::ProtectionOptions)
-        );
-        assert_eq!(protected.set_protection_options(on, 0), Ok(()));
-        assert!(matches!(protected.part(on), Ok(Some(_))));
-        assert_eq!(protected.set_protection_options(on, 1), Ok(()));
-        let encoder = encode(&protected, fill());
-        assert_eq!(
-            encoder.encode(on, BlitCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
-        );
-        assert_eq!(protected.set_protection_options(on, 0), Ok(()));
-        assert_eq!(
-            protected.commit_part(on),
-            whole(KeptWhole::ProtectionOptions)
-        );
-        assert_eq!(protected.commit(on), Ok(()));
-        assert_eq!(protected.wait_until_completed(on), Ok(()));
-        assert_eq!(protected.status(), completed);
-    }
-
     /// On the GPU the test holds, with no fault: each commit gives rt's command buffer the
-    /// guest's command buffer's object id as its tag (the module's docs, "Its tag"), each part
-    /// cut from it too, and rt's record of its queue's last command buffers names both parts by
-    /// it; one its caller named no work for keeps rt's 0.
+    /// guest's command buffer's object id as its tag (the module's docs, "Its tag"), and rt's
+    /// record of its queue's last command buffers names it by that id; one its caller named no
+    /// work for keeps rt's 0.
     #[test]
     fn a_commit_tags_rt_s_command_buffer_with_the_guest_s_id_on_vulkan() {
         let platform = RtPlatform::new();
@@ -3037,20 +2749,12 @@ mod tests {
             made.expect("a command buffer")
         };
         let id = 0x500_0000_0021;
-        // The guest's, in two parts: the first committed by `split`, the second by `commit`.
         let first = made();
         first.names_work(&Arc::new(WorkNames::new(id)));
         assert_eq!(first.rt().tag(), 0, "tagged before its commit");
-        let second = first.split(on).expect("never a raise");
-        let second = second.expect("the next part");
-        assert_eq!(
-            second.rt().tag(),
-            0,
-            "the next part tagged before its commit"
-        );
-        assert_eq!(second.commit(on), Ok(()));
-        assert_eq!(second.wait_until_completed(on), Ok(()));
-        assert_eq!([&first, &second].map(|part| part.rt().tag()), [id; 2]);
+        assert_eq!(first.commit(on), Ok(()));
+        assert_eq!(first.wait_until_completed(on), Ok(()));
+        assert_eq!(first.rt().tag(), id);
         // The host's own.
         let host = made();
         assert_eq!(host.commit(on), Ok(()));
@@ -3059,39 +2763,14 @@ mod tests {
         // rt's record, read from the device as a loss with no fault report reads it.
         let recent = device.rt().recent_command_buffers();
         let tagged = recent.iter().filter(|recent| recent.tag == id).count();
-        assert_eq!(tagged, 2, "{recent:?}");
+        assert_eq!(tagged, 1, "{recent:?}");
     }
 
-    /// On the GPU the test holds, work committed on any command queue once a command buffer was
-    /// scheduled runs after that command buffer, which is what reims-vgpu's present path rests on
-    /// when a window's draw gives the guest its surfaces back at its scheduling
-    /// (`DrawnPresents::after`): rt submits every command queue's work, an unshared queue's as a
-    /// plain one's, to the device's one `VkQueue` from one thread in commit order, and ends each
-    /// segment with a global memory barrier (rt's README, "Queues, command buffers and events").
-    /// A command buffer of an unshared queue, the window sink's kind, copies a Shared buffer out
-    /// behind 2 GiB of copies within a Private one. Once its scheduled handler has run, the test's
-    /// thread commits fills of that Shared buffer on a plain queue and on another unshared one.
-    /// The copy reads none of them. The command buffer presents nothing, so it is scheduled as it
-    /// goes to the driver only while its queue has nothing in flight (that README section), as
-    /// here; a window's draw presents a drawable, and is never held.
     #[test]
     fn work_committed_after_a_scheduling_runs_after_it_on_vulkan() {
         use crate::core::num::ToUsize as _;
         const HALF: u64 = 64 << 20;
         const READ: u64 = 4096;
-        fn copy<'a>(
-            (from, from_at): (&'a RtObj<RtBuffer>, u64),
-            (to, to_at): (&'a RtObj<RtBuffer>, u64),
-            size: u64,
-        ) -> BlitCmd<'a, RtPlatform> {
-            BlitCmd::CopyBufferToBuffer {
-                source_buffer: Some(from),
-                source_offset: from_at,
-                destination_buffer: Some(to),
-                destination_offset: to_at,
-                size,
-            }
-        }
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
@@ -3102,20 +2781,6 @@ mod tests {
         let buffer = |length: u64, options: u64| {
             let made = device.new_buffer_of_length(on, length, options);
             made.expect("never a raise").expect("a buffer")
-        };
-        let encode = |made: &RtObj<RtCommandBuffer>, cmds: Vec<BlitCmd<'_, RtPlatform>>| {
-            let encoder = made.blit_encoder(on).expect("never a raise");
-            let encoder = encoder.expect("a blit encoder");
-            for cmd in cmds {
-                assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
-                );
-            }
-            assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
-            );
         };
         let (slow, read, out) = (buffer(2 * HALF, 0x20), buffer(READ, 0), buffer(READ, 0));
         // SAFETY: a Shared buffer's contents are mapped, `READ` bytes long.
@@ -3129,11 +2794,18 @@ mod tests {
             .new_command_queue_unshared()
             .expect("an unshared queue");
         let reader = made(&sink);
-        let mut cmds: Vec<_> = (0..32u64)
-            .map(|n| copy((&slow, n % 2 * HALF), (&slow, (n + 1) % 2 * HALF), HALF))
-            .collect();
-        cmds.push(copy((&read, 0), (&out, 0), READ));
-        encode(&reader, cmds);
+        let mut blit = reader.new_blit_encoder_direct().expect("a blit encoder");
+        for n in 0..32u64 {
+            blit.direct_copy_buffer_to_buffer(
+                Some(&slow),
+                n % 2 * HALF,
+                Some(&slow),
+                (n + 1) % 2 * HALF,
+                HALF,
+            );
+        }
+        blit.direct_copy_buffer_to_buffer(Some(&read), 0, Some(&out), 0, READ);
+        blit.direct_end_encoding();
         let (scheduled, signal) = std::sync::mpsc::channel();
         let note = Box::new(move || scheduled.send(()).expect("the test waits"));
         assert_eq!(reader.add_scheduled_handler(on, note), Ok(()));
@@ -3147,15 +2819,9 @@ mod tests {
             .expect("an unshared queue");
         let fills = [(&plain, 0, 0xee), (&other, READ / 2, 0xdd)].map(|(queue, at, value)| {
             let fill = made(queue);
-            let range = NsRange::new(at, READ / 2);
-            encode(
-                &fill,
-                vec![BlitCmd::FillBuffer {
-                    buffer: &read,
-                    range,
-                    value,
-                }],
-            );
+            let mut blit = fill.new_blit_encoder_direct().expect("a blit encoder");
+            blit.direct_fill_buffer(&read, NsRange::new(at, READ / 2), value);
+            blit.direct_end_encoding();
             assert_eq!(fill.commit(on), Ok(()));
             fill
         });

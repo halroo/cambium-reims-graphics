@@ -10,7 +10,7 @@
 //! Such a texture is rt's texture of the descriptor, an image of every level of the platform's own
 //! (`super::texture::make_over`, of the buffer's storage mode), whose level 0 takes the buffer's
 //! bytes at its first use, and again at its first use after a `didModifyData`, as an x86 Mac's
-//! tiled texture takes them (docs/graphics-kext/dgpu-oracle.md, Q11). Its later levels are not
+//! tiled texture takes them. Its later levels are not
 //! made, where the Macs make each from the one above: they keep what they hold, as rt makes none
 //! of the format's. Each such make is counted (`super::buffer`'s `TILED_LEVELS_GAP_CODE`).
 //!
@@ -43,7 +43,7 @@
 //! no level; and the later levels are not made. Each texture's take is counted ([`TAKES_CODE`]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use metal2vulkan_runtime as rt;
 
@@ -81,6 +81,15 @@ pub struct Tiled {
     stale: AtomicBool,
 }
 
+/// How many live [`Tiled`] textures exist across the process.
+static TILED_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// How many live [`Tiled`] textures exist across the process.
+#[inline]
+pub fn live_count() -> u64 {
+    TILED_LIVE.load(Ordering::Relaxed)
+}
+
 impl Tiled {
     /// rt's `texture`, taking the bytes of `buffer` from `offset`, rows `bytes_per_row` apart,
     /// at its first use.
@@ -90,6 +99,7 @@ impl Tiled {
         offset: u64,
         bytes_per_row: u64,
     ) -> Arc<Tiled> {
+        TILED_LIVE.fetch_add(1, Ordering::Relaxed);
         Arc::new(Tiled {
             texture: texture.clone(),
             buffer: buffer.clone_ref(),
@@ -102,6 +112,12 @@ impl Tiled {
     /// `didModifyData`: its next use takes the bytes again.
     pub(super) fn modified(&self) {
         self.stale.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Tiled {
+    fn drop(&mut self) {
+        TILED_LIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -157,11 +173,15 @@ pub(super) fn bad_layout(
 
 /// A command buffer's tiled textures used while their bytes were to take, each once, until its
 /// commit takes those whose bytes still are ([`Takes::take`]).
-#[derive(Clone, Default)]
-pub struct Takes(Arc<Mutex<Vec<Arc<Tiled>>>>);
+#[derive(Default)]
+pub struct Takes {
+    noted: Mutex<Vec<Arc<Tiled>>>,
+    active: AtomicBool,
+}
 
 impl Takes {
     /// The command buffer used `texture`: noted where it is tiled and its bytes are to take.
+    #[inline]
     pub fn used(&self, texture: &RtTexture) {
         if let Some(tiled) = texture.tiled() {
             self.used_tiled(tiled);
@@ -169,20 +189,26 @@ impl Takes {
     }
 
     /// The command buffer used the tiled texture `tiled`: noted where its bytes are to take.
+    #[inline]
     pub fn used_tiled(&self, tiled: &Arc<Tiled>) {
         if !tiled.stale.load(Ordering::Acquire) {
             return;
         }
-        let mut noted = self.0.lock();
+        let mut noted = self.noted.lock();
         if !noted.iter().any(|t| Arc::ptr_eq(t, tiled)) {
             noted.push(Arc::clone(tiled));
+            self.active.store(true, Ordering::Relaxed);
         }
     }
 
     /// The commit, on `device`: takes the bytes of each texture noted whose bytes are still to
     /// take, ahead of the command buffer (the module's docs). None is noted since.
+    #[inline]
     pub fn take(&self, device: &RtDevice) {
-        let noted = std::mem::take(&mut *self.0.lock());
+        if !self.active.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let noted = std::mem::take(&mut *self.noted.lock());
         let stale: Vec<Arc<Tiled>> = (noted.into_iter())
             .filter(|t| t.stale.swap(false, Ordering::AcqRel))
             .collect();
@@ -226,13 +252,6 @@ fn take(device: &rt::Device, tiled: &[Arc<Tiled>]) {
         }
     }
     encoder.end_encoding();
-    // Its GPU times join the pacing line's GPU time (`crate::pacing`).
-    let timed = command_buffer.add_completed_handler(|made: &rt::CommandBuffer| {
-        crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
-    });
-    if let Err(error) = timed {
-        rt_refused(SEL, &error);
-    }
     if let Err(error) = command_buffer.commit() {
         rt_refused(SEL, &error);
         return;

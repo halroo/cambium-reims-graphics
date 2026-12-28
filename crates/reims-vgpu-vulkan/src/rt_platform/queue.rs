@@ -1,6 +1,8 @@
 //! The rt platform's command queue ([`RtQueue`]): rt's queue, whose `commandBuffer` makes rt's
 //! command buffers ([`super::command`]).
 
+use std::sync::{Arc, OnceLock, Weak};
+
 use metal2vulkan_runtime as rt;
 
 use crate::core::platform::command::CommandQueue;
@@ -16,6 +18,7 @@ use super::{RtObj, RtPlatform};
 pub struct RtQueue {
     /// rt's queue.
     rt: rt::CommandQueue,
+    abandon: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// The device, which its command buffers answer.
     device: RtObj<RtDevice>,
 }
@@ -23,7 +26,11 @@ pub struct RtQueue {
 impl RtQueue {
     /// The queue over rt's `queue` of `device`.
     pub fn new(queue: rt::CommandQueue, device: RtObj<RtDevice>) -> RtQueue {
-        RtQueue { rt: queue, device }
+        RtQueue {
+            rt: queue,
+            abandon: OnceLock::new(),
+            device,
+        }
     }
 
     /// rt's queue.
@@ -33,6 +40,14 @@ impl RtQueue {
 }
 
 impl CommandQueue<RtPlatform> for RtObj<RtQueue> {
+    fn abandonment(&self) -> Option<Weak<dyn Fn() + Send + Sync>> {
+        let hook = self.abandon.get_or_init(|| {
+            let queue = self.rt.clone();
+            Arc::new(move || queue.abandon())
+        });
+        Some(Arc::downgrade(hook))
+    }
+
     /// rt's command buffer, which waits as Metal's does while the queue's most command buffers
     /// are made and not yet completed; nil where rt refuses it, counted under the refusal's kind
     /// (a wait for room on rt's own handler thread, a quiesced device).
@@ -40,25 +55,17 @@ impl CommandQueue<RtPlatform> for RtObj<RtQueue> {
         &self,
         on: OnFault,
     ) -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-        let recorded_call = crate::recorder::rec_call!("commandBuffer", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-                let _ = on;
-                Ok(match self.rt.command_buffer() {
-                    Ok(made) => Some(RtObj::new(RtCommandBuffer::new(
-                        made,
-                        self.rt.clone(),
-                        self.device.clone_ref(),
-                    ))),
-                    Err(error) => {
-                        rt_refused_create("commandBuffer", &error);
-                        None
-                    }
-                })
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+            let _ = on;
+            Ok(match self.rt.command_buffer() {
+                Ok(made) => Some(RtObj::new(
+                    RtCommandBuffer::new(made, self.device.clone_ref())
+                        .with_abandonment(self.abandon.get().cloned()),
+                )),
+                Err(error) => {
+                    rt_refused_create("commandBuffer", &error);
+                    None
+                }
+            })
     }
 
     /// Nothing: a label is a diagnostic, and nothing reads it back.

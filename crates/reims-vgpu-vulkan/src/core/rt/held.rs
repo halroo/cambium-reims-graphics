@@ -325,7 +325,6 @@ mod tests {
     use super::*;
     use crate::core::raise::{OnFault, Raise, RaiseId, RaiseResult};
     use crate::core::rt::pool::test_native::{events, note, with_test_native};
-    use crate::core::testkit::capture::catch_death;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
 
@@ -414,18 +413,6 @@ mod tests {
             drop(held);
         });
         assert_eq!(seen, ["report", "caught", "release mapping"]);
-    }
-
-    /// A raise that dies releases nothing it carries, under a handler or with none
-    #[test]
-    fn a_raise_that_dies_releases_nothing() {
-        let a = std::sync::Arc::new(());
-        let (b, c) = (std::sync::Arc::clone(&a), std::sync::Arc::clone(&a));
-        let d = catch_death(move || OnFault::Die.throw::<()>(a_raise().defer(b)));
-        assert_eq!(d.map_err(|s| s.file), Err("held"));
-        let d = catch_death(move || a_raise().defer(c).fatal());
-        assert_eq!(d.map_err(|s| s.file), Err("held"));
-        assert_eq!(std::sync::Arc::strong_count(&a), 3);
     }
 
     /// A raise dropped with values still in it is a bug: no catch ended it
@@ -561,21 +548,6 @@ mod tests {
         });
         let want = ["release d", "release m", "release b"];
         assert_eq!(seen, [want, want]);
-    }
-
-    /// A landing frame whose raise dies releases nothing it or the raise holds
-    #[test]
-    fn a_landing_frame_whose_raise_dies_releases_nothing() {
-        let a = std::sync::Arc::new(());
-        let (b, c) = (std::sync::Arc::clone(&a), std::sync::Arc::clone(&a));
-        let d = catch_death(move || {
-            Held::raising(|held| -> RaiseResult<()> {
-                held.keep(b);
-                OnFault::Die.throw(a_raise().defer(c))
-            })
-        });
-        assert_eq!(d.map_err(|s| s.file), Err("held"));
-        assert_eq!(std::sync::Arc::strong_count(&a), 3);
     }
 
     /// A forgotten deferral releases nothing

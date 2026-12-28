@@ -1,18 +1,6 @@
-[alias]
-xtask = "run --package xtask --"
-
-[env]
-# jemalloc's build (tikv-jemalloc-sys, reims-vgpu-c's allocator on arm64 macOS) with no malloc
-# zone. Its configure reads `enable_zone_allocator` from the environment as it reads
-# `--disable-zone-allocator`, which the crate's build script does not pass. With the zone, the
-# archive `cargo xtask dist` links whole (`ld -r -force_load`) registers jemalloc as the first
-# malloc zone of every host that links it, ahead of the system's.
-enable_zone_allocator = "no"
-
 # rustc's parallel front end on every compile, with as many threads as the host has cores
-# (`-Zthreads=0`), through Cargo's profile rustflags, which add to `RUSTFLAGS` rather than give way
-# to it. `test`, `debugging` and `checked` inherit it from `dev` and `release`. The toolchain is
-# nightly for this (rust-toolchain.toml).
+# (`-Zthreads=0`), through Cargo's profile rustflags. The toolchain is pinned in
+# `rust-toolchain.toml`.
 [unstable]
 profile-rustflags = true
 
@@ -21,14 +9,3 @@ rustflags = ["-Zthreads=0"]
 
 [profile.release]
 rustflags = ["-Zthreads=0"]
-
-# aes 0.8's ARMv8 backend on every aarch64 build: the CPU's AES instructions, chosen at run time,
-# with its software backend kept for a CPU without them. aea-tools decrypts an IPSW's encrypted
-# images with aes 0.8 (crates/reims-ctl's and crates/reims-restore's workspaces; this one links
-# no aes), which builds only its software backend on aarch64 without `--cfg aes_armv8`. aes 0.9,
-# which those workspaces also link, reads no such flag and takes the instructions by itself.
-# Cargo reads this file for those workspaces too, from a build in this checkout: install-ctl.sh's
-# `cargo install` runs at its root. Target rustflags give way to RUSTFLAGS and
-# CARGO_ENCODED_RUSTFLAGS in the environment, and the profile rustflags above add to them.
-[target.'cfg(target_arch = "aarch64")']
-rustflags = ["--cfg", "aes_armv8"]

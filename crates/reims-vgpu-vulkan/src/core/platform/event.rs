@@ -5,6 +5,11 @@ use crate::core::raise::RaiseResult;
 
 /// `id<MTLSharedEvent>`.
 pub trait SharedEvent<P: Platform>: Handle {
+    /// An external authority owns the timeline, which survives any renderer context.
+    fn has_external_timeline(&self) -> bool {
+        false
+    }
+
     /// sel: setSignaledValue:
     fn set_signaled_value(&self, signaled_value: u64) -> RaiseResult<()>;
     /// sel: signaledValue — the value as the event has it now: what the CPU set and the GPU

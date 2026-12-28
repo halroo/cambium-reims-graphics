@@ -6,7 +6,6 @@
 
 #import "RgfxLibrary.h"
 #include "RgfxFiles.hpp"
-#include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 
 #include <cerrno>

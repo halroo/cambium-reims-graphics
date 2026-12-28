@@ -24,7 +24,6 @@
 
 #include "RgfxAirArguments.hpp"
 
-class RgfxRegion;
 class RgfxSerializer;
 
 /// A .metallib's install name and the install names of the dynamic libraries it was linked
@@ -137,23 +136,6 @@ static const MTLFunctionType kRgfxFunctionTypeExtern = (MTLFunctionType)4;
                                       length:(NSUInteger)length
                                       device:(nullable id<MTLDevice>)device
                                   serializer:(nullable RgfxSerializer *)serializer;
-
-/// Creates a library from `length` bytes of .metallib/AIR at `bytes` by streaming
-/// them through a staging window of `region` made for this library and given back
-/// once the host has copied it out (RgfxLibraryStream.hpp), one
-/// RGFX_CMD_LIBRARY_FROM_REGION per chunk, for a library larger than one ring
-/// message. The chunks carry the content key where `key` (32 bytes) is not null.
-/// Returns nil if `serializer` or `region` is null, the region has no room for a
-/// window even of page-sized chunks, the host did not take a chunk (`*status`
-/// kRgfxNoAnswer), or the device refused the library (`*status` its answer to the
-/// last chunk).
-+ (nullable instancetype)libraryStreamingBytes:(const void *)bytes
-                                       length:(NSUInteger)length
-                                          key:(nullable const uint8_t *)key
-                                       region:(nullable RgfxRegion *)region
-                                       device:(nullable id<MTLDevice>)device
-                                   serializer:(nullable RgfxSerializer *)serializer
-                                       status:(uint32_t *)status;
 
 @end
 

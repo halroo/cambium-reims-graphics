@@ -758,14 +758,9 @@ bool isRendererPluginData(NSData *data)
 // function (ARGUMENT_LAYOUT, RgfxArgumentEncoder.h); nil where it takes none there.
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
 {
-	id<MTLDevice> device = self.device;
-	RgfxRegion *region = [device conformsToProtocol:@protocol(RgfxRegionHolder)]
-	                         ? [(id<RgfxRegionHolder>)device region]
-	                         : nullptr;
 	return [RgfxArgumentEncoder encoderOfFunction:self
 	                                  bufferIndex:bufferIndex
-	                                       region:region
-	                                       device:device
+	                                       device:self.device
 	                                   serializer:[self serializer]];
 }
 

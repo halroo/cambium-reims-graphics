@@ -34,11 +34,7 @@ fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + 
     let made = std::thread::Builder::new()
         .name(kept_name(name).to_owned())
         .stack_size(stack_size)
-        .spawn(move || {
-            // The whole name, for the pacing line (`crate::pacing`).
-            super::thread_times::keep_name(name);
-            body();
-        });
+        .spawn(body);
     if made.is_err() {
         fatal(DeathId::Platform {
             kind: DeathKind::Abort,

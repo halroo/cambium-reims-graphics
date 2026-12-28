@@ -238,8 +238,7 @@ float RgfxRateMapMinFactorOf(MTLRasterizationRateMapDescriptor *d)
 	if (bufferId != 0 && buffer.storageMode == MTLStorageModePrivate)
 		endsTheProcess("copyParameterDataToBuffer:offset:");
 	const bool inPlace = bufferId != 0 && [buffer isKindOfClass:[RgfxBuffer class]] &&
-	                     buffer.storageMode == MTLStorageModeShared &&
-	                     [(RgfxBuffer *)buffer rgfxShadow] == nullptr;
+	                     buffer.storageMode == MTLStorageModeShared;
 	uint64_t values[3];
 	if (inPlace || bufferId == 0) {
 		const uint32_t status = _serializer->queryRateMap(

@@ -1,10 +1,8 @@
 //! The OS services on Linux: the clocks ([`LinuxClock`]), threads ([`LinuxThreads`]), Mach VM's
 //! calls over `mmap` ([`LinuxVm`]), whose views of the guest's pages map the files the backing
-//! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), what
-//! the window system's Vulkan extensions take here (`crate::os`'s `wsi`: the surface
-//! extensions), and, with glibc, the heap a heavy pipeline make left free handed back to Linux
-//! (`heap_trim`). No Objective-C runs here: core pushes no autorelease pool where none is
-//! installed.
+//! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), and, with
+//! glibc, the heap a heavy pipeline make left free handed back to Linux (`heap_trim`). No
+//! Objective-C runs here: core pushes no autorelease pool where none is installed.
 
 mod budget;
 mod clock;
@@ -15,11 +13,8 @@ mod heap_trim;
 mod hints;
 mod import;
 mod lease;
-mod thread_times;
 mod threads;
 mod vm;
-
-use std::ffi::CStr;
 
 pub use clock::LinuxClock;
 pub use device_lend::{
@@ -36,7 +31,6 @@ pub use hints::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
 pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
 pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_dma_buf};
 pub use lease::{GuestMemoryLease, lease_guest_memory};
-pub(crate) use thread_times::{keep_thread_name, thread_times};
 pub use threads::LinuxThreads;
 pub use vm::{LinuxVm, RegionMemory};
 
@@ -44,15 +38,6 @@ pub use vm::{LinuxVm, RegionMemory};
 pub(crate) use vm::allocate_aliasable;
 #[cfg(test)]
 pub(crate) use vm::tests::{PAGE, mapped, writable};
-
-/// The instance's surface extensions a display's window may present over, besides
-/// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Wayland's,
-/// XCB's and Xlib's, so a window opens over whichever the window library picks.
-pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 3] = [
-    ash::khr::wayland_surface::NAME,
-    ash::khr::xcb_surface::NAME,
-    ash::khr::xlib_surface::NAME,
-];
 
 /// The clocks.
 pub type OsClock = LinuxClock;

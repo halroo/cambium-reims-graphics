@@ -16,9 +16,7 @@
 #include <memory>
 
 #include "RgfxManagedLayout.hpp"
-#include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp" // RgfxSerializer, RgfxTextureDescriptor (wire)
-#include "../../kext/src/RgfxUserClientABI.hpp" // kRgfxKextFeatureSharedTextures
 #include "RgfxLog.hpp"
 
 #import <objc/runtime.h>
@@ -1237,12 +1235,10 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	// A Managed texture the host keeps in two copies on a GPU that shares the CPU's memory: its
 	// getBytes: reads the GPU's copy on the device (rgfxManagedGetBytes:).
 	BOOL _managedReadsGpuCopy;
-	// The buffer a texture made over one lies in (kept), its offset and bytes per row, and the
-	// guest's creator that made it (an RGFX_TEXTURE_CREATOR_*; 0 for a texture over no buffer).
+	// The buffer a texture made over one lies in (kept), its offset and bytes per row.
 	id<MTLBuffer> _buffer;
 	uint64_t _bufferOffset;
 	uint64_t _bufferBytesPerRow;
-	uint32_t _creator;
 	// A view's texture (kept), and the level and slice of it the view starts at; nil and 0 for
 	// a texture that is no view.
 	RgfxTexture *_parent;
@@ -1255,15 +1251,6 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	BOOL _framebufferOnly; // the descriptor's private framebufferOnly (RgfxMetalPrivate.h)
 	BOOL _isDrawable;      // the descriptor's private isDrawable (RgfxMetalPrivate.h)
 	uint64_t _number;      // uniqueIdentifier
-	// A shared texture's (sharedTextureWithDescriptor:, textureFromSharedHandle:): the kext's
-	// calls, borrowed from the device as the serializer is; its token, made at its first handle,
-	// or the handle's for one opened, kept while the texture lives; and whether the kext named the
-	// texture by it, under _shareLock once made (a lock of the texture's own: an app may hold the
-	// texture's runtime lock, tests/bundle_sync_check.sh). Null and NO for any other texture.
-	const RgfxTextureShareLink *_share;
-	IOSurfaceRef _shareToken;
-	BOOL _shareNamed;
-	std::mutex _shareLock;
 }
 
 namespace {
@@ -1273,12 +1260,11 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 } // namespace
 
 + (instancetype)managedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
-                                      region:(RgfxRegion *)region
                                        slabs:(RgfxSlabs *)slabs
                                       device:(id<MTLDevice>)device
                                   serializer:(RgfxSerializer *)serializer
 {
-	if (descriptor == nil || region == nullptr || serializer == nullptr) {
+	if (descriptor == nil || serializer == nullptr) {
 		return nil;
 	}
 	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
@@ -1287,45 +1273,16 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	if (!rgfxPixelFormatBlock(desc.pixel_format, &block) || !layout->init(desc, block)) {
 		return nil;
 	}
-	// A new Managed texture reads zero, as Metal's do. Its copy's memory goes back once the host
-	// has dropped the copy's buffer, which goes after the texture that holds it (its destroy
-	// first).
-	RgfxBuffer *cpu = nil;
-	uint8_t *bytes = nullptr;
-	if (slabs != nullptr) {
-		// A Shared buffer of the slabs, zeroed as every new one is.
-		cpu = [RgfxBuffer bufferForDeviceWithLength:layout->size()
-		                                    options:MTLResourceStorageModeShared
-		                                      bytes:nullptr
-		                                  maxLength:0
-		                                      slabs:slabs
-		                                     device:device
-		                                 serializer:serializer];
-		if (cpu == nil)
-			return nil;
-		// Read without a message: -contents would park the copy in the caller's autorelease pool
-		// (RgfxBufferContents); the texture holds `cpu`.
-		bytes = static_cast<uint8_t *>(RgfxBufferContents(cpu));
-	} else {
-		RgfxRegion::Block copy = region->allocate(layout->size());
-		if (!copy.ok) {
-			return nil;
-		}
-		bytes = const_cast<uint8_t *>(copy.ptr);
-		std::memset(bytes, 0, layout->size());
-		const uint64_t offset = copy.offset;
-		cpu = [RgfxBuffer bufferOverHostMemoryWithContents:bytes
-		                                      regionOffset:offset
-		                                            length:layout->size()
-		                                           options:MTLResourceStorageModeShared
-		                                       deallocator:^{ region->release(offset); }
-		                                            device:device
-		                                        serializer:serializer];
-		if (cpu == nil) {
-			region->release(offset); // no buffer lies over the block
-			return nil;
-		}
-	}
+	RgfxBuffer *cpu = [RgfxBuffer bufferForDeviceWithLength:layout->size()
+	                                                options:MTLResourceStorageModeShared
+	                                                  bytes:nullptr
+	                                              maxLength:0
+	                                                  slabs:slabs
+	                                                 device:device
+	                                             serializer:serializer];
+	if (cpu == nil || RgfxBufferContents(cpu) == nullptr)
+		return nil;
+	uint8_t *bytes = static_cast<uint8_t *>(RgfxBufferContents(cpu));
 	RgfxCreated created = serializer->createManagedTexture(
 	    desc, [cpu rgfxObjId], block.bytes, block.width, block.height,
 	    block.linear ? RGFX_MANAGED_TEXTURE_LINEAR : 0, RgfxSerializer::kDefaultAddressAlign,
@@ -1352,67 +1309,10 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	return t;
 }
 
-+ (BOOL)rgfxManagedCopyHolds:(MTLTextureDescriptor *)descriptor
-{
-	if (descriptor == nil)
-		return NO;
-	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
-	RgfxFormatBlock block = {};
-	RgfxManagedLayout layout;
-	return rgfxPixelFormatBlock(desc.pixel_format, &block) && layout.init(desc, block);
-}
-
-+ (instancetype)textureWithManagedDescriptor:(MTLTextureDescriptor *)descriptor
-                                      region:(RgfxRegion *)region
-                                       slabs:(RgfxSlabs *)slabs
-                                      device:(id<MTLDevice>)device
-                                  serializer:(RgfxSerializer *)serializer
-                                 copyRefused:(BOOL *)copyRefused
-{
-	if (copyRefused != nullptr)
-		*copyRefused = NO;
-	// The format and shape decide, before any memory is asked for: one a CPU copy holds is made
-	// with its copy or not at all, as Metal's Managed texture has its copy or is not made.
-	if ([RgfxTexture rgfxManagedCopyHolds:descriptor]) {
-		RgfxTexture *managed = [RgfxTexture managedTextureWithDescriptor:descriptor
-		                                                          region:region
-		                                                           slabs:slabs
-		                                                          device:device
-		                                                      serializer:serializer];
-		if (managed == nil && copyRefused != nullptr)
-			*copyRefused = YES;
-		return managed;
-	}
-	return [RgfxTexture textureWithDescriptor:descriptor
-	                                     heap:RGFX_OBJ_NONE
-	                               heapOffset:0
-	                                   device:device
-	                               serializer:serializer];
-}
-
 + (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                buffer:(RgfxResource<MTLBuffer> *)buffer
                                offset:(uint64_t)offset
                           bytesPerRow:(uint64_t)bytesPerRow
-                               device:(id<MTLDevice>)device
-                           serializer:(RgfxSerializer *)serializer
-{
-	return [self textureWithDescriptor:descriptor
-	                            buffer:buffer
-	                            offset:offset
-	                       bytesPerRow:bytesPerRow
-	                           creator:RGFX_TEXTURE_CREATOR_PUBLIC
-	                      askedStorage:descriptor.storageMode
-	                            device:device
-	                        serializer:serializer];
-}
-
-+ (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
-                               buffer:(RgfxResource<MTLBuffer> *)buffer
-                               offset:(uint64_t)offset
-                          bytesPerRow:(uint64_t)bytesPerRow
-                              creator:(uint32_t)creator
-                         askedStorage:(MTLStorageMode)askedStorage
                                device:(id<MTLDevice>)device
                            serializer:(RgfxSerializer *)serializer
 {
@@ -1422,8 +1322,6 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	                           bytesPerRow:bytesPerRow
 	                                linear:NO
 	                         bytesPerImage:0
-	                               creator:creator
-	                          askedStorage:askedStorage
 	                                device:device
 	                            serializer:serializer];
 }
@@ -1442,23 +1340,17 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	                           bytesPerRow:bytesPerRow
 	                                linear:YES
 	                         bytesPerImage:bytesPerImage
-	                               creator:RGFX_TEXTURE_CREATOR_PUBLIC
-	                          askedStorage:descriptor.storageMode
 	                                device:device
 	                            serializer:serializer];
 }
 
-// A texture over `buffer`, made by the linear form's message where `linear` says so, which names
-// no creator; else by TEXTURE_FROM_BUFFER, which names `creator`, the storage the descriptor
-// asked, `askedStorage`, and whether `buffer` is a heap's, where the kext took TEXTURE_CREATOR.
+// A texture over `buffer`, made by the linear form's message where `linear` says so.
 + (instancetype)rgfxTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                    buffer:(RgfxResource<MTLBuffer> *)buffer
                                    offset:(uint64_t)offset
                               bytesPerRow:(uint64_t)bytesPerRow
                                    linear:(BOOL)linear
                             bytesPerImage:(uint64_t)bytesPerImage
-                                  creator:(uint32_t)creator
-                             askedStorage:(MTLStorageMode)askedStorage
                                    device:(id<MTLDevice>)device
                                serializer:(RgfxSerializer *)serializer
 {
@@ -1466,43 +1358,15 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		return nil;
 	}
 	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
-	// Over a buffer over the app's own pages, the create returns once the device made the
-	// texture, where the kext takes such creates answered: a make over pages may copy their bytes
-	// out and back, and the app's writes after the create are its own (RgfxRingWriter::
-	// tryPostAnswered).
-	const bool answered =
-	    [buffer isKindOfClass:[RgfxBuffer class]] && [(RgfxBuffer *)buffer rgfxOverPagesItself];
-	RgfxTextureFromBufferCreator named = {};
-	named.creator = creator;
-	named.descriptor_storage_mode = static_cast<uint16_t>(askedStorage);
-	named.flags = [buffer heap] != nil ? RGFX_TEXTURE_CREATOR_IN_HEAP : 0;
 	RgfxCreated created =
 	    linear ? serializer->createLinearTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow,
-	                                                       bytesPerImage, desc, answered)
-	           : serializer->createTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow, desc,
-	                                                 named, answered);
+	                                                       bytesPerImage, desc)
+	           : serializer->createTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow, desc);
 	if (created.resource_id == 0) {
 		return nil;
 	}
 	if (serializer->refused(created))
 		return nil; // the device never got it
-	// An answered create the device did not carry out (its platform refused the texture): nil,
-	// as Metal answers a texture it does not make, logged once. The id's destroy drops what the
-	// device keeps of it, and the resource id goes back once that destroy has gone.
-	if (answered && created.status == RGFX_STATUS_REFUSED) {
-		static std::atomic<bool> logged{false};
-		if (!logged.exchange(true)) {
-			rgfxLogLine(@"RGFX: a texture over pages buffer 0x%llx (%llu x %llu, format %u, "
-			            @"%llu bytes a row) the device refused: answered nil",
-			            (unsigned long long)[buffer rgfxObjId], (unsigned long long)desc.width,
-			            (unsigned long long)desc.height, (unsigned)desc.pixel_format,
-			            (unsigned long long)bytesPerRow);
-		}
-		const uint64_t resourceId = created.resource_id;
-		serializer->destroy(created.obj_id,
-		                    [serializer, resourceId] { serializer->releaseResourceId(resourceId); });
-		return nil;
-	}
 	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
 	                                         gpuAddress:0
 	                                         resourceId:created.resource_id
@@ -1522,7 +1386,6 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		}
 		t->_bufferOffset = offset;
 		t->_bufferBytesPerRow = bytesPerRow;
-		t->_creator = creator;
 		[t rgfxTakeDescriptor:descriptor];
 	}
 	return t;
@@ -1596,121 +1459,6 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	return t;
 }
 
-+ (instancetype)sharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
-                                     device:(id<MTLDevice>)device
-                                 serializer:(RgfxSerializer *)serializer
-                                      share:(const RgfxTextureShareLink *)share
-{
-	if (share == nullptr || serializer == nullptr || descriptor == nil ||
-	    descriptor.storageMode != MTLStorageModePrivate)
-		return nil;
-	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
-	RgfxCreated created = serializer->createSharedTexture(desc);
-	if (created.resource_id == 0)
-		return nil; // no resource id left
-	if (serializer->refused(created))
-		return nil; // the device never got it
-	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
-	                                        gpuAddress:0
-	                                        resourceId:created.resource_id
-	                                        descriptor:desc
-	                                            device:device
-	                                        serializer:serializer];
-	[t rgfxTakeDescriptor:descriptor];
-	if (t != nil)
-		t->_share = share;
-	return t;
-}
-
-+ (instancetype)textureFromSharedHandle:(MTLSharedTextureHandle *)handle
-                                 device:(id<MTLDevice>)device
-                             serializer:(RgfxSerializer *)serializer
-                                  share:(const RgfxTextureShareLink *)share
-{
-	if (handle == nil || share == nullptr || serializer == nullptr ||
-	    ![handle respondsToSelector:@selector(ioSurface)])
-		return nil;
-	IOSurfaceRef token = [handle ioSurface];
-	if (token == nullptr)
-		return nil;
-	RgfxCreated created = serializer->takeTextureIds();
-	if (created.resource_id == 0)
-		return nil; // no resource id left
-	RgfxTextureDescriptor desc = {};
-	const uint32_t status = share->importTexture(share->context, created.obj_id,
-	                                             created.resource_id, IOSurfaceGetID(token), &desc);
-	if (status != RGFX_STATUS_OK) {
-		serializer->refused(created); // nothing was made: the resource id goes back
-		return nil;
-	}
-	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
-	                                        gpuAddress:0
-	                                        resourceId:created.resource_id
-	                                        descriptor:desc
-	                                            device:device
-	                                        serializer:serializer];
-	if (t != nil) {
-		t->_share = share;
-		CFRetain(token);
-		t->_shareToken = token;
-		t->_shareNamed = YES;
-		t.label = handle.label;
-	}
-	return t;
-}
-
-const RgfxTextureShareLink *rgfxOfferedTextureShare(uint64_t kextFeatures,
-                                                    const RgfxTextureShareLink *kext)
-{
-	return (kextFeatures & kRgfxKextFeatureSharedTextures) != 0 ? kext : nullptr;
-}
-
-namespace {
-// A shared texture's token: an IOSurface of a page that holds no texels, made for `device`. The
-// process holds it while the texture or a handle of it lives, and any process the handle reaches
-// holds it once NSXPC carries the handle there, which is what lets the kext open the texture for
-// it (RgfxSharedTextureNames.hpp in the kext). Its creation properties name the device's
-// registryID under kMetalRegistryID: Metal's handle made over a surface (initWithIOSurface:label:)
-// answers the device of that ID, there and once NSXPC has carried it to another process, and
-// ends the process for a surface that names no device's ID or another's (measured:
-// tools/oracle/oracle_shtex.m made, the AMD 5300M under macOS 26.7.1). Null for a device of no
-// registryID.
-IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
-{
-	const uint64_t registryID = [device respondsToSelector:@selector(registryID)]
-	                                ? device.registryID
-	                                : 0;
-	if (registryID == 0)
-		return nullptr;
-	NSDictionary *properties = @{
-		(id)kIOSurfaceBytesPerElement : @1,
-		(id)kIOSurfaceAllocSize : @4096,
-		@"kMetalRegistryID" : @(registryID),
-	};
-	return IOSurfaceCreate((__bridge CFDictionaryRef)properties);
-}
-} // namespace
-
-// The token the texture's handles carry, named to the kext at the first ask: null where the
-// texture is not a shared one, or the token or its name was not made (asked again at the next
-// handle).
-- (IOSurfaceRef)rgfxShareToken
-{
-	if (_share == nullptr)
-		return nullptr;
-	std::lock_guard<std::mutex> hold(_shareLock);
-	if (_shareNamed)
-		return _shareToken;
-	if (_shareToken == nullptr)
-		_shareToken = rgfxNewShareToken(self.device);
-	if (_shareToken == nullptr)
-		return nullptr;
-	const uint32_t status =
-	    _share->exportTexture(_share->context, self.rgfxObjId, IOSurfaceGetID(_shareToken));
-	_shareNamed = status == RGFX_STATUS_OK;
-	return _shareNamed ? _shareToken : nullptr;
-}
-
 - (instancetype)initWithObjId:(uint64_t)objId
                    gpuAddress:(uint64_t)gpuAddress
                    resourceId:(uint64_t)resourceId
@@ -1720,6 +1468,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 {
 	self = [super initWithObjId:objId device:device serializer:serializer];
 	if (self) {
+		_rgfxTracksInFlight = 1;
 		_desc = desc;
 		_gpuAddress = gpuAddress;
 		_resourceId = resourceId;
@@ -1748,29 +1497,9 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 
 - (void)dealloc
 {
-	// The host drops the texture as the app lets it go, after any command buffer that names it
-	// (each keeps it while it runs), then its id goes back to the process's chunks, once the
-	// command buffers committed before are done (RgfxRetireGate), so a texture made with the id
-	// later is created on ring 0 after this one's destroy and run by no buffer before it.
-	// A texture over a buffer keeps the buffer until then: the host's texture lies in it.
-	// A shared texture's token: the handles made of it hold it on their own, and the kext's name
-	// of the texture lasts while any process holds it.
-	if (_shareToken != nullptr)
-		CFRelease(_shareToken);
-	RgfxSerializer *serializer = _serializer;
-	uint64_t resourceId = _resourceId;
-	uint64_t address = _gpuAddress; // a device-placed texture's, picked by its create
-	// A view keeps its texture until then too, so the host drops the view first.
-	id<MTLBuffer> buffer = _buffer;
-	RgfxTexture *parent = _parent;
-	[self rgfxRetireThen:[serializer, resourceId, address, buffer, parent]() mutable {
-		buffer = nil;
-		parent = nil;
-		if (serializer == nullptr)
-			return;
-		serializer->releaseResourceId(resourceId);
-		serializer->releaseAddress(address);
-	}];
+	// Metal2vulkan-runtime retains backing images/buffers until GPU completion; only Automatic
+	// guest heap sub-allocations (`_rangeHeld` in RgfxResource) defer give-back via RgfxRetireGate.
+	[self rgfxRetireThen:nullptr];
 }
 
 // --- MTLTexture shape (from the stored descriptor) ---------------------------
@@ -2177,9 +1906,11 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
-	if (_parent != nil || _buffer != nil) {
+	if (_parent != nil || _buffer != nil || self.heap != nil) {
 		return MTLPurgeableStateNonVolatile;
 	}
+	if (_serializer != nullptr && _objId != RGFX_OBJ_NONE)
+		_serializer->setTexturePurgeable(_objId, static_cast<uint64_t>(state));
 	return [super setPurgeableState:state];
 }
 
@@ -2517,114 +2248,10 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	return (_bufferBytesPerRow * rows + 127) / 128 * 128;
 }
 
-// rgfxCopyRegionByBlit:'s copy where the Shared pool refused its staging buffer of `staging`
-// bytes: through `device`'s reserve (RgfxCopyReserving), held for the whole call, in slices of at
-// most its size, one image at a time, each the most whole rows of blocks it holds, or, where one
-// row is more than it holds, the most whole blocks of a row; each slice a blit on `queue` the
-// call waits for before the next, so one is in flight at a time and the bytes arrive in the
-// order the caller's rows give them. No slice takes memory: the reserve was made as the device
-// started (RgfxCopyReserve). Slow only there: a commit and a wait a slice. NO where a slice's
-// command buffer is not made or the device fails its blit, logged once, as the one blit's are.
-- (BOOL)rgfxCopyRegionInSlices:(MTLRegion)region
-                   mipmapLevel:(NSUInteger)level
-                         slice:(NSUInteger)slice
-                         shape:(RgfxCopyShape)shape
-                         bytes:(uint8_t *)caller
-                   bytesPerRow:(uint64_t)bytesPerRow
-                    imageBytes:(uint64_t)imageBytes
-                       toBytes:(BOOL)toBytes
-                       staging:(uint64_t)staging
-                        device:(id<RgfxCopyReserving>)device
-                         queue:(id<MTLCommandQueue>)queue
-{
-	const RgfxBlockShape b = rgfxBlockShapeOf(self.pixelFormat);
-	const uint64_t rowBlocks = shape.rowBytes / b.bytes;
-	enum Failed { kNone, kNoCommandBuffer, kBlitFailed };
-	auto copySlices = [&](id<MTLBuffer> reserve, uint8_t *held, uint64_t size) -> Failed {
-		// The blocks of a row a slice takes, and its rows.
-		const uint64_t cols = std::min<uint64_t>(rowBlocks, size / b.bytes);
-		const uint64_t rows = cols < rowBlocks ? 1 : std::max<uint64_t>(1, size / shape.rowBytes);
-		for (uint64_t z = 0; z < shape.images; z++) {
-			for (uint64_t r0 = 0; r0 < shape.rows; r0 += rows) {
-				for (uint64_t c0 = 0; c0 < rowBlocks; c0 += cols) {
-					const uint64_t n = std::min(rows, shape.rows - r0);
-					const uint64_t m = std::min(cols, rowBlocks - c0);
-					const uint64_t pieceRow = m * b.bytes;
-					// Its texels: whole blocks, but at the region's right and bottom edges, whose
-					// last blocks the region may cut.
-					MTLRegion piece = region;
-					piece.origin.x += c0 * b.width;
-					piece.origin.y += r0 * b.height;
-					piece.origin.z += z;
-					piece.size.width =
-					    std::min<NSUInteger>(m * b.width, region.size.width - c0 * b.width);
-					piece.size.height =
-					    std::min<NSUInteger>(n * b.height, region.size.height - r0 * b.height);
-					piece.size.depth = 1;
-					uint8_t *at = caller + z * imageBytes + r0 * bytesPerRow + c0 * b.bytes;
-					if (!toBytes) {
-						for (uint64_t r = 0; r < n; r++)
-							std::memcpy(held + r * pieceRow, at + r * bytesPerRow, pieceRow);
-					}
-					id<MTLCommandBuffer> cb = [queue commandBuffer];
-					id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-					if (blit == nil)
-						return kNoCommandBuffer;
-					if (toBytes) {
-						[blit copyFromTexture:self
-						                 sourceSlice:slice
-						                 sourceLevel:level
-						                sourceOrigin:piece.origin
-						                  sourceSize:piece.size
-						                    toBuffer:reserve
-						           destinationOffset:0
-						      destinationBytesPerRow:pieceRow
-						    destinationBytesPerImage:pieceRow * n];
-					} else {
-						[blit copyFromBuffer:reserve
-						           sourceOffset:0
-						      sourceBytesPerRow:pieceRow
-						    sourceBytesPerImage:pieceRow * n
-						             sourceSize:piece.size
-						              toTexture:self
-						       destinationSlice:slice
-						       destinationLevel:level
-						      destinationOrigin:piece.origin];
-					}
-					[blit endEncoding];
-					[cb commit];
-					[cb waitUntilCompleted];
-					if (cb.status != MTLCommandBufferStatusCompleted)
-						return kBlitFailed;
-					if (toBytes) {
-						for (uint64_t r = 0; r < n; r++)
-							std::memcpy(at + r * bytesPerRow, held + r * pieceRow, pieceRow);
-					}
-				}
-			}
-		}
-		return kNone;
-	};
-	__block Failed failed = kNone;
-	[device rgfxUseCopyReserveFor:staging
-	                         body:^(id<MTLBuffer> reserve, uint8_t *held, uint64_t size) {
-		                         failed = copySlices(reserve, held, size);
-	                         }];
-	if (failed == kNoCommandBuffer) {
-		static std::atomic<bool> logged{false};
-		rgfxNoteCopyRefused(logged, @"no command buffer for a slice of a CPU copy", self);
-	} else if (failed == kBlitFailed) {
-		static std::atomic<bool> logged{false};
-		rgfxNoteCopyRefused(logged, @"the device failed a slice of a CPU copy's blit", self);
-	}
-	return failed == kNone;
-}
-
 // Copies `region` (of shape `shape`) of `level` and `slice` between the texture and the
 // caller's `caller`, rows `bytesPerRow` apart and images `imageBytes` apart, through a staging
 // buffer of the region's rows, packed, by a blit on the device's copy queue that the call waits
-// for: out of the texture when `toBytes`, else into it. Where the Shared pool refuses the staging
-// buffer, through the device's reserve in slices (rgfxCopyRegionInSlices:). NO where no command
+// for: out of the texture when `toBytes`, else into it. NO where no staging buffer or command
 // buffer is made or the device fails the blit, each logged once, having copied nothing out.
 - (BOOL)rgfxCopyRegionByBlit:(MTLRegion)region
                  mipmapLevel:(NSUInteger)level
@@ -2653,22 +2280,6 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> stage =
 	    [device newBufferWithLength:stageImage * shape.images options:MTLResourceStorageModeShared];
 	uint8_t *staged = static_cast<uint8_t *>(RgfxBufferContents(stage));
-	// A staging buffer the Shared pool refused: the copy goes through the device's reserve, in
-	// slices, and its bytes arrive (rgfxCopyRegionInSlices:).
-	if (staged == nullptr && queue != nil &&
-	    [(id)device respondsToSelector:@selector(rgfxUseCopyReserveFor:body:)]) {
-		return [self rgfxCopyRegionInSlices:region
-		                        mipmapLevel:level
-		                              slice:slice
-		                              shape:shape
-		                              bytes:caller
-		                        bytesPerRow:bytesPerRow
-		                         imageBytes:imageBytes
-		                            toBytes:toBytes
-		                            staging:stageImage * shape.images
-		                             device:(id<RgfxCopyReserving>)device
-		                              queue:queue];
-	}
 	id<MTLCommandBuffer> cb = [queue commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 	if (staged == nullptr || blit == nil) {
@@ -2847,13 +2458,36 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		// texture's level 0 read and write the buffer's bytes, not the copy, and the next GPU
 		// use after a replaceRegion: of level 0 reads every level made from the new bytes,
 		// where a CPU write of the bytes alone is not taken (measured on the AMD 5300M and the
-		// Intel 630 under macOS 26.7.1, docs/graphics-kext/dgpu-oracle.md, Q11). Where the kext
-		// took TEXTURE_CREATOR, a tiled texture of one level tells it too
-		// (rgfxTellsModifiedData).
-		if (!toBytes && [self rgfxTellsModifiedData])
-			_serializer->textureDidModifyData([self rgfxObjId],
-			                                  {RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION, _creator});
+		// Intel 630 under macOS 26.7.1, docs/graphics-kext/dgpu-oracle.md, Q11).
+		if (!toBytes && _desc.mipmap_level_count > 1 && _serializer != nullptr)
+			_serializer->textureDidModifyData([self rgfxObjId]);
 		return;
+	}
+
+	if (_serializer != nullptr) {
+		const RgfxObjId texId = [self rgfxObjId];
+		if (texId != RGFX_OBJ_NONE &&
+		    region.origin.x <= UINT32_MAX && region.origin.y <= UINT32_MAX &&
+		    region.origin.z <= UINT32_MAX && region.size.width <= UINT32_MAX &&
+		    region.size.height <= UINT32_MAX && region.size.depth <= UINT32_MAX &&
+		    level <= UINT32_MAX && slice <= UINT32_MAX) {
+			const uint32_t orig[3] = {static_cast<uint32_t>(region.origin.x),
+			                          static_cast<uint32_t>(region.origin.y),
+			                          static_cast<uint32_t>(region.origin.z)};
+			const uint32_t sz[3] = {static_cast<uint32_t>(region.size.width),
+			                        static_cast<uint32_t>(region.size.height),
+			                        static_cast<uint32_t>(region.size.depth)};
+			const bool ok = toBytes ? _serializer->textureGetBytes(
+			                              texId, static_cast<uint32_t>(level),
+			                              static_cast<uint32_t>(slice), orig, sz, caller,
+			                              bytesPerRow, imageBytes)
+			                        : _serializer->textureReplaceRegionBytes(
+			                              texId, static_cast<uint32_t>(level),
+			                              static_cast<uint32_t>(slice), orig, sz, caller,
+			                              bytesPerRow, imageBytes);
+			if (ok)
+				return;
+		}
 	}
 
 	(void)[self rgfxCopyRegionByBlit:region
@@ -2973,8 +2607,8 @@ RGFX_RESOURCE_SPI
 // The members of Metal's texture SPI that the AMD 5300M's and the Intel 630's textures both
 // answer (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m).
 
-// Metal's IOAccel texture answers gpuResourceID with gpuHandle
-// (MTLIOAccelTexture, macOS 27.0.1), and both x86 Macs' fresh texture answers one value as its
+// Metal's IOAccel texture answers gpuResourceID with gpuHandle (read from code,
+// MTLIOAccelTexture, macOS 27.0.1), and both x86 Macs' fresh texture answers one value as its
 // handle, its resource index and its identifier (measured: macOS 26.7.1, oracle_spi_members
 // answers): the handle and the index are gpuResourceID's value, the id the host numbered the
 // texture by.
@@ -2989,7 +2623,7 @@ RGFX_RESOURCE_SPI
 }
 
 // Six faces for a cube texture and a cube array's, one for any other, as Metal's IOAccel texture
-// counts them (MTLIOAccelTexture's initializers, macOS 27.0.1; measured: 1 for a
+// counts them (read from code, MTLIOAccelTexture's initializers, macOS 27.0.1; measured: 1 for a
 // 2D texture, macOS 26.7.1).
 - (NSUInteger)numFaces
 {
@@ -2997,8 +2631,8 @@ RGFX_RESOURCE_SPI
 	return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray ? 6 : 1;
 }
 
-// No colour space conversion and no compression: the base answers 0 for each
-// (_MTLResource and MTLIOAccelTexture, macOS 27.0.1), and so do both x86 Macs' textures (measured:
+// No colour space conversion and no compression: the base answers 0 for each (read from code,
+// _MTLResource and MTLIOAccelTexture, macOS 27.0.1), and so do both x86 Macs' textures (measured:
 // macOS 26.7.1, oracle_spi_members answers).
 - (uint64_t)colorSpaceConversionMatrix
 {
@@ -3044,10 +2678,7 @@ RGFX_RESOURCE_SPI
 // no-copy one's block first taking the app's bytes); a view's is its texture's. Any other texture
 // has nothing to tell: one over a Shared buffer is the buffer's bytes, which the host reads in
 // place, one over an IOSurface takes the surface's bytes at a commit once a CPU has written them
-// under a lock (RgfxIOSurface.h), and no other texture's memory is the CPU's to write. Where the
-// kext took TEXTURE_CREATOR, a tiled texture of one level tells the host too
-// (rgfxTellsModifiedData), which changes nothing for it there and is counted, before its buffer's
-// didModifyRange:.
+// under a lock (RgfxIOSurface.h), and no other texture's memory is the CPU's to write.
 - (void)didModifyData
 {
 	if (_parent != nil) {
@@ -3057,25 +2688,12 @@ RGFX_RESOURCE_SPI
 	id<MTLBuffer> buffer = _buffer;
 	if (buffer == nil)
 		return;
-	if ([self rgfxTellsModifiedData])
-		_serializer->textureDidModifyData([self rgfxObjId],
-		                                  {RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA, _creator});
-	if (_desc.mipmap_level_count > 1)
+	if (_desc.mipmap_level_count > 1) {
+		if (_serializer != nullptr)
+			_serializer->textureDidModifyData([self rgfxObjId]);
 		return;
+	}
 	[buffer didModifyRange:NSMakeRange(0, buffer.length)];
-}
-
-// Whether a CPU change of the bytes the texture lies over is told to the host
-// (TEXTURE_DID_MODIFY_DATA): a mipmapped texture over a buffer's is, as its copy takes them again
-// (didModifyData, above); and where the kext took TEXTURE_CREATOR (RgfxSerializer::
-// carriesTextureCreator), so is every tiled texture's, of one level too, which the host counts by
-// its creator and cause. NO without a serializer.
-- (BOOL)rgfxTellsModifiedData
-{
-	if (_serializer == nullptr || _buffer == nil)
-		return NO;
-	return _desc.mipmap_level_count > 1 ||
-	       (_creator == RGFX_TEXTURE_CREATOR_TILED && _serializer->carriesTextureCreator());
 }
 
 // Whether the GPU keeps the texture's contents losslessly compressed, by the rule Metal's follows
@@ -3117,12 +2735,9 @@ RGFX_RESOURCE_SPI
 	return parent != nil ? (id<MTLResource>)parent : (id<MTLResource>)self.buffer;
 }
 
-// YES for a shared texture and one opened from its handle; a view of either is not one, as
-// Metal's answer (measured: tools/oracle/oracle_shtex.m views, the M3 Max and the AMD 5300M and
-// Intel 630).
 - (BOOL)isShareable
 {
-	return _share != nullptr;
+	return NO;
 }
 
 - (MTLTextureSparseTier)sparseTextureTier
@@ -3159,19 +2774,10 @@ RGFX_RESOURCE_SPI
 	return nil;
 }
 
-// A new handle at each ask, each Metal's own over the texture's one token, labelled as the texture
-// is, as Metal's handles are (measured: tools/oracle/oracle_shtex.m one, the M3 Max and the AMD
-// 5300M and Intel 630); nil for a texture that is not shareable (a view of one among them, as
-// Metal's), where the release's handle takes no IOSurface, or where the kext named nothing.
 - (MTLSharedTextureHandle *)newSharedTextureHandle
 {
-	if (_share == nullptr ||
-	    ![MTLSharedTextureHandle instancesRespondToSelector:@selector(initWithIOSurface:label:)])
-		return nil;
-	IOSurfaceRef token = [self rgfxShareToken];
-	if (token == nullptr)
-		return nil;
-	return [[MTLSharedTextureHandle alloc] initWithIOSurface:token label:self.label];
+	RGFX_UNSUPPORTED("shared texture handles");
+	return nil;
 }
 
 @end

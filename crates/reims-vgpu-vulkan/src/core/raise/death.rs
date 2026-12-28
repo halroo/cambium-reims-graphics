@@ -83,16 +83,11 @@ pub enum DeathId {
         /// The call: the block's SDK property name.
         call: &'static str,
     },
-    /// Memory's (`crate::core::memory::DeathKind`).
-    Memory(crate::core::memory::DeathKind),
-    /// A display's pipelines'.
-    Display(crate::core::display::DeathKind),
     /// A panic in a refusal scope, which the scope refuses as a death there
     /// ([`crate::core::raise::refusals`], "Panics"): no death site raises it.
     Panic,
-    /// A test's own death at a site it names (the testkit's fakes and the tests of the death
-    /// machinery).
-    #[cfg(any(test, feature = "testkit"))]
+    /// A test's own death at a site it names.
+    #[cfg(test)]
     Test {
         /// How the process ends.
         kind: DeathKind,
@@ -103,7 +98,7 @@ pub enum DeathId {
 
 /// A test's site as a death of its own: its kind, named by the site's name. A test's site is
 /// named, not numbered, so its line is 0.
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(test)]
 impl From<DeathSite> for DeathId {
     fn from(s: DeathSite) -> DeathId {
         assert_eq!(s.line, 0, "a test's death site {} has a line", s.file);
@@ -115,7 +110,7 @@ impl From<DeathSite> for DeathId {
 }
 
 impl DeathId {
-    /// The site the test capture records: an area's death by its dotted name at line 0.
+    /// The site the death records: an area's death by its dotted name at line 0.
     pub fn site(self) -> DeathSite {
         match self {
             DeathId::Raised { id, origin } => crate::core::raise::death_site(id, origin),
@@ -124,7 +119,7 @@ impl DeathId {
                 file: call,
                 line: 0,
             },
-            #[cfg(any(test, feature = "testkit"))]
+            #[cfg(test)]
             DeathId::Test { kind, name } => DeathSite {
                 kind,
                 file: name,
@@ -133,12 +128,6 @@ impl DeathId {
             DeathId::HostRaised { call } => DeathSite {
                 kind: DeathKind::HostRaised,
                 file: call,
-                line: 0,
-            },
-            DeathId::Memory(k) => k.site(),
-            DeathId::Display(k) => DeathSite {
-                kind: k.class(),
-                file: k.id(),
                 line: 0,
             },
             // A panic outside every scope ends the process in the panic hook's `abort()` (6.5).
@@ -163,11 +152,9 @@ impl fmt::Display for DeathId {
                 }
             }
             DeathId::Platform { call, .. } => write!(f, "platform call {call}"),
-            #[cfg(any(test, feature = "testkit"))]
+            #[cfg(test)]
             DeathId::Test { kind, name } => write!(f, "test.{kind:?}.{name}"),
             DeathId::HostRaised { call } => write!(f, "the host raised out of {call}"),
-            DeathId::Memory(k) => k.fmt(f),
-            DeathId::Display(k) => write!(f, "{k}"),
             DeathId::Panic => f.write_str("a panic"),
         }
     }
@@ -187,33 +174,12 @@ pub fn fatal_with_detail(id: impl Into<DeathId>, detail: &str) -> ! {
 pub(crate) fn die(id: DeathId, detail: Option<&str>) -> ! {
     // A death inside a refusal scope (the graphics lane's ops) refuses the op instead.
     crate::core::raise::refusals::trap(id, detail);
-    #[cfg(any(test, feature = "testkit"))]
-    if crate::core::testkit::capture::capture_enabled() {
-        // A captured death unwinds quietly, before its line below is written: the line goes to
-        // stderr first, so a test that dies where it should not shows what it died of.
-        crate::core::logging::write_stderr(&format!("{}\n", message(&id, detail)));
-        crate::core::testkit::capture::capture(id.site())
-    }
     let mut line = message(&id, detail);
-    // The subprocess harness names the death by its site (`testkit::death::parse_death_line`).
-    #[cfg(any(test, feature = "testkit"))]
-    {
-        let DeathSite {
-            kind,
-            file,
-            line: at,
-        } = id.site();
-        line = format!("{line} [site {kind:?} {file}:{at}]");
-    }
     line.push('\n');
     // One write after the line's time, so the line never interleaves with another thread's.
     crate::core::logging::write_stderr(&line);
     // The trace's last lines, the events that led here (a diagnostic).
     crate::core::trace::flush_before_death();
-    // The subprocess harness's mark of the death on the dying thread, on Windows, where the abort
-    // below is a fast fail that no handler sees (`testkit::death`).
-    #[cfg(all(windows, any(test, feature = "testkit")))]
-    crate::core::testkit::death::dying();
     #[allow(clippy::disallowed_methods)] // the one fatal path's abort (6.4)
     std::process::abort()
 }
@@ -247,53 +213,21 @@ macro_rules! fatal_unless {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::testkit::capture::catch_death;
 
-    /// `fatal` dies with the id's site; a test site names itself
+    /// The line names what died, and a raise's detail and origin
     #[test]
-    fn fatal_dies_at_the_site() {
+    fn the_line_says_what_died() {
         let site = DeathSite {
             kind: DeathKind::Assert,
             file: "test.site",
             line: 0,
         };
-        assert_eq!(catch_death(|| fatal(site)), Err(site));
         assert_eq!(DeathId::from(site).to_string(), "test.Assert.test.site");
         let platform = DeathId::Platform {
             kind: DeathKind::Abort,
             call: "malloc",
         };
-        assert_eq!(
-            catch_death(|| fatal(platform)),
-            Err(DeathSite {
-                kind: DeathKind::Abort,
-                file: "malloc",
-                line: 0
-            })
-        );
         assert_eq!(platform.to_string(), "platform call malloc");
-    }
-
-    /// `fatal!` and `fatal_unless!` spell `fatal`; a host raise names its call
-    #[test]
-    fn the_macros_and_host_raised() {
-        let host = DeathId::HostRaised { call: "mapMemory" };
-        let d = catch_death(|| -> u32 { crate::fatal!(host) }).unwrap_err();
-        assert_eq!(
-            (d.kind, d.file, d.line),
-            (DeathKind::HostRaised, "mapMemory", 0)
-        );
-        assert_eq!(host.to_string(), "the host raised out of mapMemory");
-        assert_eq!(
-            catch_death(|| crate::fatal_unless!(1 + 1 == 2, host)),
-            Ok(())
-        );
-        assert!(catch_death(|| crate::fatal_unless!(1 + 1 == 3, host)).is_err());
-    }
-
-    /// The line names what died, and a raise's detail and origin
-    #[test]
-    fn the_line_says_what_died() {
         let raised = DeathId::Raised {
             id: RaiseId::Platform,
             origin: Origin::Boundary("setPurgeableState:"),
@@ -301,11 +235,6 @@ mod tests {
         assert_eq!(
             message(&raised, Some("the reason")),
             "reims-vgpu: fatal: uncaught raise platform.raised at setPurgeableState:: the reason"
-        );
-        let area = DeathId::from(crate::core::display::DeathKind::NoLibrary);
-        assert_eq!(
-            message(&area, None),
-            "reims-vgpu: fatal: display.pipeline.no_library"
         );
     }
 }

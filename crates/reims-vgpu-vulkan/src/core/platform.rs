@@ -65,12 +65,6 @@ pub trait Platform: Sized + Send + Sync + 'static {
     type CommandQueue: command::CommandQueue<Self>;
     /// `id<MTLCommandBuffer>`.
     type CommandBuffer: command::CommandBuffer<Self>;
-    /// `id<MTLBlitCommandEncoder>`.
-    type BlitEncoder: blit::BlitEncoder<Self>;
-    /// `id<MTLComputeCommandEncoder>`.
-    type ComputeEncoder: compute::ComputeEncoder<Self>;
-    /// `id<MTLRenderCommandEncoder>`.
-    type RenderEncoder: render::RenderEncoder<Self>;
     /// `id<MTLBuffer>`.
     type Buffer: resource::Buffer<Self>;
     /// `id<MTLTexture>`.
